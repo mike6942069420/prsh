@@ -62,3 +62,6 @@ The command line interaction is handled by the [rustyline](https://crates.io/cra
 - [ ] Implement execution of shell commands and Python code
 - [ ] Add script file support
 - [ ] ...
+  
+## License
+Good old GPLv3, all crates used (pyo3, rustyline, termion) are compatible with this license. See their source repositories for more information.

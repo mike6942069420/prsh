@@ -10,33 +10,56 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-    in
-    {
-      # `nix develop`: cargo and the Python that pyo3 links against.
-      devShells.${system}.default = pkgs.mkShell {
-        buildInputs = [
-          pkgs.rustup
-          pkgs.python315
-        ];
-        shellHook = ''
-          rustup default stable  # installs it the first time
-        '';
-      };
+      python = pkgs.python3; # nixpkgs' default: its packages are prebuilt in the binary cache
 
-      # `nix build`, or `inputs.prsh.packages.x86_64-linux.default` in a NixOS config.
-      packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
+      prsh = pkgs.rustPlatform.buildRustPackage {
         pname = "prsh";
         version = "0.1.0";
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
         # pyo3 asks this Python how to link to it; the binary then uses its libpython.
-        nativeBuildInputs = [ pkgs.python315 ];
-        buildInputs = [ pkgs.python315 ];
+        nativeBuildInputs = [ python ];
+        buildInputs = [ python ];
         meta = {
           description = "Shell whose language is Python";
           license = pkgs.lib.licenses.gpl3Only;
           mainProgram = "prsh";
         };
       };
+
+      # prsh, seeing the Python packages `f` picks: `withPackages (ps: [ ps.requests ])`. Nix's
+      # Python reads both variables at startup and removes them, so commands don't inherit them.
+      withPackages =
+        f:
+        let
+          env = python.withPackages f;
+        in
+        pkgs.runCommand "prsh-${prsh.version}"
+          {
+            nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+            inherit (prsh) meta;
+            passthru = { inherit withPackages; };
+          }
+          ''
+            makeBinaryWrapper ${prsh}/bin/prsh $out/bin/prsh \
+              --set NIX_PYTHONPATH ${env}/${python.sitePackages} \
+              --set NIX_PYTHONEXECUTABLE ${env}/bin/python3
+          '';
+    in
+    {
+      # `nix develop`: cargo and the Python that pyo3 links against.
+      devShells.${system}.default = pkgs.mkShell {
+        buildInputs = [
+          pkgs.rustup
+          python
+        ];
+        shellHook = ''
+          rustup default stable  # installs it the first time
+        '';
+      };
+
+      # `nix build`, or in a NixOS config `inputs.prsh.packages.x86_64-linux.default`, or with
+      # Python packages `(inputs.prsh.packages.x86_64-linux.default.withPackages (ps: [ ... ]))`.
+      packages.${system}.default = withPackages (ps: [ ]);
     };
 }

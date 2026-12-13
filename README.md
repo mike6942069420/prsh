@@ -110,8 +110,8 @@ prsh --translate s.prsh   # print the Python a script becomes, line for line
   `sys.path`, so helpers that use `$` can be shared. A `name.py` in the same folder wins.
   `.prsh` modules are translated on each import, never cached in `__pycache__`.
 - **Python packages:** on NixOS, pick them where you install prsh:
-  `(inputs.prsh.packages.x86_64-linux.default.withPackages (ps: [ ps.requests ]))`. Elsewhere,
-  `pip install --user` with the Python prsh was built with.
+  `(pkgs.prsh.withPackages (ps: [ ps.requests ]))`. Elsewhere, `pip install --user` with the
+  Python prsh was built with.
 - **`~/.prshrc`** is run by interactive shells only, in the prompt's namespace. Put your imports
   and helper functions there.
 - **History** is saved to `~/.prsh_history` after each command, one entry per line (newlines
@@ -143,6 +143,8 @@ prsh --translate s.prsh   # print the Python a script becomes, line for line
 
 ## Building
 The Nix flake provides the toolchain and Python (`nix develop`, with nixpkgs' default `python3`), and the package (`nix build`).
+In a NixOS config, its overlay adds `pkgs.prsh`, built with the system's own nixpkgs:
+`nixpkgs.overlays = [ inputs.prsh.overlays.default ];`.
 ```bash
 cargo build --release
 cargo test        # unit tests, scripts (tests/scripts.rs) and real terminal sessions (tests/interactive.rs)

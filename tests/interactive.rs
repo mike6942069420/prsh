@@ -60,7 +60,8 @@ impl Pty {
             seen: 0,
             home,
         };
-        p.expect("tester:");
+        p.expect("[tester@"); // the prompt: [user@host:dir]@
+        p.expect(":~]@ ");
         p
     }
 
@@ -456,4 +457,27 @@ fn blocks_and_paste() {
             .starts_with("for i in range(2):<\\n>    if i:<\\n>        print('in' + 'ner', i)\n"),
         "{history}"
     );
+}
+
+#[test]
+fn ctrl_space_and_ctrl_x() {
+    let mut p = Pty::start("ctrl_space", &[]);
+    p.send("\x00");
+    p.expect(":~]@ $(");
+    p.send("echo @(6 * 7))\r");
+    p.expect("42\n");
+    // At the cursor, like any typed text.
+    p.send("x = echo hi)\x01\x06\x06\x06\x06\x00");
+    p.expect(":~]@ x = $(echo hi)");
+    p.send("\r");
+    p.send("x\r");
+    p.expect("'hi'\n");
+    // Ctrl-X closes the block at the end of the line and runs it.
+    p.send("\x00echo ok\x01\x18");
+    p.expect(":~]@ $(echo ok)\nok\n");
+    p.send("\x04");
+    let home = p.home.clone();
+    assert_eq!(p.exit_code(), 0);
+    let history = std::fs::read_to_string(home.join(".prsh_history")).unwrap();
+    assert_eq!(history, "$(echo @(6 * 7))\nx = $(echo hi)\nx\n$(echo ok)\n");
 }

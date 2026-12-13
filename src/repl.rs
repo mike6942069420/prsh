@@ -57,6 +57,23 @@ pub fn run() -> i32 {
             ReedlineEvent::Enter,
         ]),
     );
+    keys.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char(' '),
+        ReedlineEvent::Edit(vec![EditCommand::InsertString("$(".into())]),
+    );
+    // Ctrl-X closes it at the end of the line, then does what Enter does.
+    keys.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('x'),
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Edit(vec![
+                EditCommand::MoveToEnd { select: false },
+                EditCommand::InsertString(")".into()),
+            ]),
+            ReedlineEvent::ExecuteHostCommand(String::new()),
+        ]),
+    );
     let mut rl = Reedline::create()
         .use_bracketed_paste(true)
         .with_history(Box::new(history))
@@ -72,12 +89,16 @@ pub fn run() -> i32 {
         )))
         .with_edit_mode(Box::new(Emacs::new(keys)));
     let user = std::env::var("USER").unwrap_or_default();
+    let mut host = [0u8; 256];
+    unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) };
+    let host = String::from_utf8_lossy(&host[..host.iter().position(|&c| c == 0).unwrap_or(0)])
+        .into_owned();
 
     loop {
         run::reap_jobs();
         let dir = short_dir();
-        let prompt = ShellPrompt(format!("[{user}:{dir}]>"));
-        terminal_marks(&dir);
+        let prompt = ShellPrompt(format!("[{user}@{host}:{dir}]"));
+        terminal_marks(&host, &dir);
         let signal = loop {
             match rl.read_line(&prompt) {
                 Ok(Signal::HostCommand(_)) => rl = enter(rl),
@@ -136,7 +157,7 @@ struct ShellPrompt(String);
 
 impl Prompt for ShellPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.0)
+        Cow::Owned(format!("{}@", self.0))
     }
     fn render_prompt_right(&self) -> Cow<'_, str> {
         Cow::Borrowed("")
@@ -180,11 +201,7 @@ fn osc(seq: &str) {
 
 /// Tells the terminal where the prompt starts (OSC 133), the current directory (OSC 7, so new
 /// windows open there) and the window title.
-fn terminal_marks(dir: &str) {
-    let mut host = [0u8; 256];
-    unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) };
-    let host = String::from_utf8_lossy(&host[..host.iter().position(|&c| c == 0).unwrap_or(0)])
-        .into_owned();
+fn terminal_marks(host: &str, dir: &str) {
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut path = String::new();
     for &c in cwd.as_os_str().as_bytes() {

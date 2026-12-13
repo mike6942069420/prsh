@@ -335,6 +335,10 @@ fn syntax_errors_show_the_users_line() {
         ("$(echo 'open)", "missing ' to close"),
         ("${}", "expected ${NAME}"),
         ("x = 1\ny = $(ls) +", "y = $(ls) +"),
+        (
+            "$(echo hi)print(1)",
+            "    $(echo hi)print(1)\nSyntaxError: invalid syntax\n",
+        ),
     ] {
         let o = prsh("syntax", code);
         assert_eq!(o.code, 1, "{code}");

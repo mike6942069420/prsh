@@ -21,7 +21,7 @@ When there is a choice, prefer removing a feature or rule over adding one, and s
 - `cargo test`: everything. Run it inside `nix develop` so it links the flake's Python. Run one test with `cargo test <name>`, e.g. `cargo test pipes_and_redirections`.
   - Unit tests in `src/syntax.rs` (translator, shell parser) and `src/repl.rs` (completion context).
   - `tests/scripts.rs` runs the real binary with `prsh -c` in a fresh directory, which is also `HOME`, and checks stdout, stderr and the exit code. Add a case here for any behaviour change.
-  - `tests/interactive.rs` drives the REPL through a pseudo-terminal (`forkpty`): prompt, multi-line blocks, paste, Ctrl-C/Ctrl-Z/fg, background jobs, `.prshrc`, editing keys, Ctrl-R, history, completion. Its `expect()` waits for text in output with escape sequences stripped. Never run prsh by hand with the real `HOME`: it would write to the user's `~/.prsh_history`.
+  - `tests/interactive.rs` drives the REPL through a pseudo-terminal (`forkpty`): prompt, multi-line blocks, paste, Ctrl-C/Ctrl-Z/fg, background jobs, `.prshrc`, editing keys, Ctrl-R, history, completion, Ctrl-Space. Its `expect()` waits for text in output with escape sequences stripped. Never run prsh by hand with the real `HOME`: it would write to the user's `~/.prsh_history`.
 - `make format`: `cargo fmt` + `cargo clippy`. Keep clippy at zero warnings.
 - **Versions:** the flake pins nixpkgs with `python315`. pyo3's newest release decides the newest Python it can link (check `max:` in pyo3-ffi's `build.rs`). libc stays on the stable 0.2 series.
 

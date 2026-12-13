@@ -89,6 +89,7 @@ prsh -c 'code' a b        # run code given on the command line
 - **Tab** completes commands, files (dotfiles included) and Python names, without adding a
   space. With several choices it completes what they share and lists them, files colored like
   `ls` does (from `LS_COLORS`); the arrow keys move through the list, Enter takes one.
+- **Ctrl-Space** types `$(`; **Ctrl-X** types `)` at the end of the line and runs it, like Enter.
 - **Ctrl-R** searches the history for the text you type. Ctrl-R again goes to older matches,
   Enter puts the match on the line (Enter again runs it, unlike bash), Ctrl-G or Esc cancels.
 - **The usual emacs-style keys work:** Ctrl-A/E, Home/End, Ctrl-Left/Right or Alt-B/F,

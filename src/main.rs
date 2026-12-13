@@ -142,6 +142,8 @@ fn show_original_line(py: Python, e: &PyErr, src: &str) {
             let _ = v.setattr("text", original);
             let _ = v.setattr("offset", py.None());
             let _ = v.setattr("end_offset", py.None());
+            // Python 3.14+ keeps the source here and prints the line (and typo hints) from it.
+            let _ = v.setattr("_metadata", py.None());
         }
     }
 }

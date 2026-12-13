@@ -60,10 +60,26 @@ fn fail(msg: &str) -> i32 {
 
 /// Starts Python with its signal handlers (Ctrl-C raises KeyboardInterrupt) and adds prsh's
 /// names to its builtins, so they work in every module without an import.
+///
+/// Python also ignores SIGPIPE and SIGXFSZ. Programs started by the shell would inherit an
+/// ignored SIGXFSZ, so it gets its default back; `Command` already resets SIGPIPE in children.
+///
+/// Code is compiled without column positions: a translated line is longer than the line the
+/// user wrote, so tracebacks would mark the wrong part of it with `^^^`.
 fn init_python() {
+    use pyo3::ffi;
     unsafe {
-        pyo3::ffi::Py_InitializeEx(1);
-        pyo3::ffi::PyEval_SaveThread();
+        let mut config = std::mem::MaybeUninit::uninit();
+        ffi::PyConfig_InitPythonConfig(config.as_mut_ptr());
+        let mut config = config.assume_init();
+        config.code_debug_ranges = 0;
+        let status = ffi::Py_InitializeFromConfig(&config);
+        ffi::PyConfig_Clear(&mut config);
+        if ffi::PyStatus_Exception(status) != 0 {
+            ffi::Py_ExitStatusException(status);
+        }
+        ffi::PyEval_SaveThread();
+        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
     }
     Python::attach(|py| -> PyResult<()> {
         let b = py.import("builtins")?;

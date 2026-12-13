@@ -45,7 +45,7 @@ Three steps, across three source files:
    - implements the builtins (`cd`, `jobs`, `fg`, `bg`).
 
 `src/main.rs`:
-- starts Python itself with `Py_InitializeEx(1)` (not pyo3's `auto-initialize`) so Python owns SIGINT and Ctrl-C raises `KeyboardInterrupt`;
+- starts Python itself (not pyo3's `auto-initialize`) with `Py_InitializeFromConfig`: Python's default config, so Python owns SIGINT and Ctrl-C raises `KeyboardInterrupt`, but with `code_debug_ranges = 0`, since columns in translated code don't match the user's line (tracebacks show the line without `^^^` markers);
 - installs `ShellError`, `__prsh_sh__` and `__prsh_env__` into the `builtins` module;
 - handles scripts, `-c` and stdin;
 - maps exceptions to exit codes (an uncaught `ShellError` exits with its `.code`).
@@ -60,7 +60,7 @@ Three steps, across three source files:
 ## Things that are easy to break
 
 - **Job control only exists when interactive** (`TERM` in `run.rs` is set by `init_job_control`). Then each pipeline gets its own process group and the terminal via `tcsetpgrp`. The `pre_exec` closure must reset the signals the shell ignores, and only use async-signal-safe libc calls.
-- **Python ignores SIGPIPE and SIGXFSZ.** Children must get them back with default handling (`yes | head` must terminate).
+- **Children must start with default signals** (`yes | head` must terminate; tests check `SigBlk`/`SigIgn` are 0). Ignored signals are inherited. Python ignores SIGPIPE and SIGXFSZ: `init_python` gives SIGXFSZ its default back, and `Command` resets SIGPIPE in children.
 - **Python's `sys.stdout` is buffered.** `run::flush_python` runs before spawning, so output stays in order when redirected, and after each REPL command, so output without a final newline shows up at once.
 - **Environment writes go through `os.environ`** (`env_set`) so Python's cached copy stays in sync. Reads use `std::env::var_os`. Never call `std::env::set_var`.
 - **f-strings are opaque to the translator:** `$` inside `{}` isn't rewritten.

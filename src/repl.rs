@@ -37,18 +37,14 @@ pub fn run() -> i32 {
         }
     };
     let mut keys = default_emacs_keybindings();
+    // Tab completes afresh each time (closing the open menu first); only arrows move in the menu.
     keys.add_binding(
         KeyModifiers::NONE,
         KeyCode::Tab,
-        ReedlineEvent::UntilFound(vec![
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Esc,
             ReedlineEvent::Menu("completion".into()),
-            ReedlineEvent::MenuNext,
         ]),
-    );
-    keys.add_binding(
-        KeyModifiers::SHIFT,
-        KeyCode::BackTab,
-        ReedlineEvent::MenuPrevious,
     );
     // Enter goes to `enter`, unless it takes a completion, or a Ctrl-R match (during the search
     // `Multiple` doesn't apply).
@@ -384,7 +380,6 @@ impl Completer for Shell {
         };
         for s in &mut found {
             s.span = Span::new(start, pos);
-            s.append_whitespace = !s.value.ends_with('/');
         }
         reedline::CompletionResult::fresh(found)
     }

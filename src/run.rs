@@ -402,8 +402,6 @@ fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<Py
                             libc::SIGTSTP,
                             libc::SIGTTIN,
                             libc::SIGTTOU,
-                            libc::SIGPIPE,
-                            libc::SIGXFSZ,
                         ] {
                             libc::signal(s, libc::SIG_DFL);
                         }

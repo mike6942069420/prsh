@@ -244,11 +244,17 @@ fn ctrl_c_and_ctrl_z() {
     p.expect("KeyboardInterrupt");
     p.line("print('after' + ' sleep')");
     p.expect("after sleep");
+    // Ctrl-Z and Ctrl-\\ don't stop or kill the shell while it runs Python code.
     p.line("while True: pass");
     p.send("\r");
     p.pause(300);
+    p.send("\x1a\x1c");
+    p.pause(300);
     p.send("\x03");
     p.expect("KeyboardInterrupt");
+    // Programs get the default signals, as in a script.
+    p.line("$(grep -E '^Sig(Blk|Ign)' /proc/self/status)");
+    p.expect("SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n");
     p.line("$(sleep 1)");
     p.pause(300);
     p.send("\x1a");
@@ -269,13 +275,20 @@ fn ctrl_c_and_ctrl_z() {
 
 #[test]
 fn completion() {
-    let mut p = Pty::start("completion", &[("some_file.txt", ""), ("only.txt", "")]);
+    let files = [
+        ("some_file.txt", ""),
+        ("only.txt", ""),
+        ("f0", "zero"),
+        ("f1", "one"),
+        ("f2", "two"),
+    ];
+    let mut p = Pty::start("completion", &files);
     std::fs::create_dir_all(p.home.join("my dir/sub")).unwrap();
     std::fs::write(p.home.join("my dir/a b.txt"), "content").unwrap();
-    // Commands, then files; one candidate completes at once.
+    // Commands, then files; one candidate completes at once, without adding a space.
     p.send("$(ech\t");
     p.expect("$(echo");
-    p.send("som\t");
+    p.send(" som\t");
     p.expect("some_file.txt");
     p.send(")\r");
     p.expect("some_file.txt\n");
@@ -287,7 +300,18 @@ fn completion() {
     // The open menu doesn't move the line.
     assert!(!p.out.contains(">|"), "{}", p.out);
     p.send("a\t)\r");
-    p.expect("$(cat my\\ dir/a\\ b.txt )\ncontent");
+    p.expect("$(cat my\\ dir/a\\ b.txt)\ncontent");
+    // Tab completes again rather than moving in the list; arrows move, Enter takes the choice.
+    for keys in ["$(cat f\t", "\t", "\t", "\r)\r"] {
+        p.send(keys);
+        p.pause(100);
+    }
+    p.expect("zero");
+    for keys in ["$(cat f\t", "\x1b[C", "\x1b[C", "\r)\r"] {
+        p.send(keys);
+        p.pause(100);
+    }
+    p.expect("two");
     p.send("$(cat \"my d\t");
     p.expect("$(cat my\\ dir/");
     p.send("\x15");
@@ -304,6 +328,9 @@ fn completion() {
     p.expect("osp.join");
     p.send("('a', 'b')\r");
     p.expect("'a/b'");
+    p.send("import time\r");
+    p.send("time.sle\t(0)\r");
+    p.expect("time.sleep(0)\n");
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
 }

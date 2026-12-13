@@ -256,6 +256,17 @@ print($(cat g))
 }
 
 #[test]
+fn commands_get_default_signals() {
+    // Nothing the shell or Python does with signals leaks into the programs it starts.
+    let code = "$(grep -E '^Sig(Blk|Ign)' /proc/self/status)";
+    ok(
+        "signals",
+        code,
+        "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n",
+    );
+}
+
+#[test]
 fn failures_are_exceptions() {
     let code = r#"
 try:
@@ -333,6 +344,21 @@ fn syntax_errors_show_the_users_line() {
             o.err
         );
     }
+}
+
+#[test]
+fn tracebacks_show_the_users_line_unmarked() {
+    // A translated line is longer than the user's: column markers (^^^) would point at the
+    // wrong place, so there are none.
+    let d = dir("traceback");
+    std::fs::write(d.join("s.prsh"), "y = [$(true), 1 / 0]  # note\n").unwrap();
+    let o = run_in(&d, &["s.prsh"], "");
+    assert!(
+        o.err
+            .ends_with("line 1, in <module>\n    y = [$(true), 1 / 0]  # note\nZeroDivisionError: division by zero\n"),
+        "{}",
+        o.err
+    );
 }
 
 #[test]

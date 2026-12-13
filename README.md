@@ -39,6 +39,7 @@ launching and line editing are written in Rust. Python only runs your own code.
    failure, and an interactive line stops where it failed. To allow a failure, catch it:
    `try: $(grep -q x f)` / `except ShellError: ...`. Pipelines fail if any command fails. The
    exception is a command killed because the next one stopped reading, as in `yes | head`.
+   Tracebacks show the lines you wrote, without Python's `^^^` column markers.
 3. **No word splitting.** An inserted value is always exactly one argument, even if it contains
    spaces. The only exception is a list or tuple, which gives one argument per element:
    `$(rm @files)`. `None` is an error. Other values are converted with `str()`.
@@ -85,8 +86,9 @@ prsh -c 'code' a b        # run code given on the command line
   automatically) when the input isn't finished: an open bracket or quote, a line ending with `:`,
   or an indented line inside a block. An empty line runs the block, typed or recalled from
   history. Pasted text is inserted as it is, and runs on Enter.
-- **Tab** completes commands, files (dotfiles included) and Python names. With several choices it shows them, files
-  colored like `ls` does (from `LS_COLORS`); Tab and Shift-Tab move through them, Enter takes one.
+- **Tab** completes commands, files (dotfiles included) and Python names, without adding a
+  space. With several choices it completes what they share and lists them, files colored like
+  `ls` does (from `LS_COLORS`); the arrow keys move through the list, Enter takes one.
 - **Ctrl-R** searches the history for the text you type. Ctrl-R again goes to older matches,
   Enter puts the match on the line (Enter again runs it, unlike bash), Ctrl-G or Esc cancels.
 - **The usual emacs-style keys work:** Ctrl-A/E, Home/End, Ctrl-Left/Right or Alt-B/F,

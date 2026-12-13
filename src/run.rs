@@ -546,7 +546,6 @@ fn wait_job(pids: &[i32], pgid: i32, allow_stop: bool) -> Waited {
 
 /// Turns exit statuses into exceptions (pipefail: any failing command fails the pipeline).
 fn check(py: Python, statuses: &[i32], args: &[&[OsString]], out: Option<&OsStr>) -> PyResult<()> {
-    let last = statuses.len() - 1;
     if statuses
         .iter()
         .any(|&s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGINT)
@@ -556,8 +555,8 @@ fn check(py: Python, statuses: &[i32], args: &[&[OsString]], out: Option<&OsStr>
     for (k, &s) in statuses.iter().enumerate() {
         let (msg, code) = if libc::WIFSIGNALED(s) {
             let sig = libc::WTERMSIG(s);
-            if sig == libc::SIGPIPE && k != last {
-                continue; // the next command stopped reading: normal, e.g. `yes | head`
+            if sig == libc::SIGPIPE {
+                continue; // its reader stopped reading: normal, e.g. `yes | head`
             }
             let name = unsafe { std::ffi::CStr::from_ptr(libc::strsignal(sig)) };
             (

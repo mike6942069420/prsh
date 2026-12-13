@@ -24,7 +24,7 @@ prsh keeps bash's speed and minimalism, with Python for all the logic. The parsi
 launching and line editing are written in Rust. Python only runs your own code.
 
 ## Status
-Version 0.1.
+Version 0.2.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   commands, failures as exceptions.
@@ -54,8 +54,9 @@ Version 0.1.
 2. **Failure is an exception.** A command that exits with a non-zero status raises `ShellError`,
    which has `.code`, `.cmd` and `.out` (the captured output, if any). A script stops at the first
    failure, and an interactive line stops where it failed. To allow a failure, catch it:
-   `try: $(grep -q x f)` / `except ShellError: ...`. Pipelines fail if any command fails. The
-   exception is a command killed because the next one stopped reading, as in `yes | head`.
+   `try: $(grep -q x f)` / `except ShellError: ...`. Pipelines fail if any command fails. A
+   command killed because its reader stopped reading isn't a failure: `yes | head`, or
+   `prsh s.prsh | head`.
    Tracebacks show the lines you wrote, without Python's `^^^` column markers.
 3. **No word splitting.** An inserted value is always exactly one argument, even if it contains
    spaces. The only exception is a list or tuple, which gives one argument per element:

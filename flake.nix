@@ -14,7 +14,7 @@
 
       prsh = pkgs.rustPlatform.buildRustPackage {
         pname = "prsh";
-        version = "0.1.0";
+        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
         # pyo3 asks this Python how to link to it; the binary then uses its libpython.

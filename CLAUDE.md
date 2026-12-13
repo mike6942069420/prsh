@@ -41,7 +41,7 @@ Three steps, across three source files:
    - opens redirections and wires pipes (`std::io::pipe`);
    - spawns with `std::process::Command`;
    - waits with raw `libc::waitpid`, with the GIL released (`py.detach`);
-   - turns statuses into `ShellError` / `KeyboardInterrupt`, with pipefail semantics and SIGPIPE of non-last commands ignored;
+   - turns statuses into `ShellError` / `KeyboardInterrupt`, with pipefail semantics, except that death by SIGPIPE is never a failure (its reader stopped);
    - implements the builtins (`cd`, `jobs`, `fg`, `bg`).
 
 `src/main.rs`:

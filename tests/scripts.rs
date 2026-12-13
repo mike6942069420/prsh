@@ -257,6 +257,28 @@ print($(cat g))
 }
 
 #[test]
+fn reader_that_stops_early_is_not_a_failure() {
+    // `prsh s.prsh | head`, with `head` already gone: like bash, the command ends and the script
+    // goes on.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prsh"))
+        .args([
+            "-c",
+            "$(seq 100000)\nimport sys; print('after', file=sys.stderr)",
+        ])
+        .env("HOME", dir("early_reader"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(
+        (String::from_utf8_lossy(&o.stderr).as_ref(), o.status.code()),
+        ("after\n", Some(0))
+    );
+}
+
+#[test]
 fn commands_get_default_signals() {
     // Nothing the shell or Python does with signals leaks into the programs it starts.
     let code = "$(grep -E '^Sig(Blk|Ign)' /proc/self/status)";

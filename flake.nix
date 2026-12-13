@@ -58,8 +58,29 @@
         '';
       };
 
-      # `nix build`, or in a NixOS config `inputs.prsh.packages.x86_64-linux.default`, or with
-      # Python packages `(inputs.prsh.packages.x86_64-linux.default.withPackages (ps: [ ... ]))`.
-      packages.${system}.default = withPackages (ps: [ ]);
+      packages.${system} = {
+        # `nix build`, or in a NixOS config `inputs.prsh.packages.x86_64-linux.default`, or with
+        # Python packages `(inputs.prsh.packages.x86_64-linux.default.withPackages (ps: [ ... ]))`.
+        default = withPackages (ps: [ ]);
+
+        # `nix build .#vscode`: the VS Code extension, for `code --install-extension result/*.vsix`.
+        vscode =
+          let
+            version = (builtins.fromJSON (builtins.readFile ./editors/vscode/package.json)).version;
+          in
+          pkgs.runCommand "prsh-vscode-${version}"
+            {
+              nativeBuildInputs = [
+                pkgs.vsce
+                pkgs.nodejs
+              ];
+            }
+            ''
+              cp -r ${./editors/vscode} ext && chmod -R u+w ext && cd ext
+              cp ${./LICENSE} LICENSE
+              mkdir $out
+              HOME=$TMPDIR vsce package --allow-missing-repository --no-dependencies -o $out/
+            '';
+      };
     };
 }

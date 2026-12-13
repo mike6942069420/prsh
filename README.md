@@ -34,6 +34,7 @@ Version 0.2.
   Ctrl-X, job control (Ctrl-Z, `fg`, `bg`), terminal integration.
 - [x] A Nix package (`nix build`), tested in the Nix sandbox.
 - [x] Importing `.prsh` files as modules.
+- [x] Syntax highlighting in VS Code.
 - [ ] Daily use as the main interactive shell for a while.
 - [ ] A tagged release, and a package in nixpkgs.
 
@@ -130,6 +131,11 @@ prsh --translate s.prsh   # print the Python a script becomes, line for line
 - **Terminal integration:** prsh reports the current directory (OSC 7) and marks each prompt
   (OSC 133), which terminals like foot use to open new windows in the same directory and to jump
   between prompts.
+- **VS Code:** `editors/vscode` highlights `.prsh` files, `.prshrc` and `#!… prsh` scripts: the
+  commands, `$`, `@`, `${NAME}`, and `;`, `&&`, `||` as errors. To install it:
+  ```bash
+  nix build .#vscode && code --install-extension result/*.vsix
+  ```
 - **Don't set `SHELL` to prsh, and don't make it your login shell yet.** Programs such as vim,
   fzf and sshd run `$SHELL -c` with bash syntax. To use prsh in foot, set `shell=prsh` in
   `foot.ini`.

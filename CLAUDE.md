@@ -11,6 +11,8 @@ The owner's design priorities, in order:
 - the least code;
 - speed.
 
+`editors/vscode/` is a VS Code extension (`nix build .#vscode` packages it as a `.vsix`): a TextMate grammar (Python's, plus injected prsh rules) and no code. The grammar copies rules from `src/syntax.rs` (what ends a `$word`, `$ @ ~ #` special only at the start of a shell word, `#` comments inside `$(...)`): change it with them.
+
 When there is a choice, prefer removing a feature or rule over adding one, and say so when proposing something.
 
 ## Commands

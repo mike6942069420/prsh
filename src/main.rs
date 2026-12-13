@@ -7,7 +7,9 @@ use pyo3::prelude::*;
 use std::ffi::OsString;
 use std::io::Read;
 
-const USAGE: &str = "usage: prsh [file | -c code] [args...]";
+const USAGE: &str = "usage: prsh [file | -c code] [args...]
+       prsh --check file...      check without running
+       prsh --translate file...  print the Python it becomes";
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -33,6 +35,9 @@ fn main() {
             ),
             None => fail(USAGE),
         },
+        Some(flag @ ("--check" | "--translate")) if args.len() > 2 => {
+            check(flag == "--translate", &args[2..])
+        }
         Some(a) if a.starts_with('-') => fail(USAGE),
         _ => {
             let path = &args[1];
@@ -59,7 +64,8 @@ fn fail(msg: &str) -> i32 {
 }
 
 /// Starts Python with its signal handlers (Ctrl-C raises KeyboardInterrupt) and adds prsh's
-/// names to its builtins, so they work in every module without an import.
+/// names to its builtins, so they work in every module without an import. `import name` also
+/// finds `name.prsh`, after `name.py`.
 ///
 /// Python also ignores SIGPIPE and SIGXFSZ. Programs started by the shell would inherit an
 /// ignored SIGXFSZ, so it gets its default back; `Command` already resets SIGPIPE in children.
@@ -86,9 +92,33 @@ fn init_python() {
         b.setattr("ShellError", py.get_type::<run::ShellError>())?;
         b.setattr("__prsh_sh__", wrap_pyfunction!(run::sh, py)?)?;
         b.setattr("__prsh_env__", Py::new(py, run::Env)?)?;
-        Ok(())
+        b.setattr("__prsh_compile__", wrap_pyfunction!(compile_module, py)?)?;
+        py.run(IMPORT_PRSH, Some(&pyo3::types::PyDict::new(py)), None)
     })
     .expect("prsh: cannot set up Python");
+}
+
+/// Teaches `import` the `.prsh` files. Their translation isn't cached in `__pycache__`: a newer
+/// prsh could translate them differently.
+const IMPORT_PRSH: &std::ffi::CStr = cr#"
+import _frozen_importlib_external as m, sys  # importlib's own, already loaded
+
+class PrshLoader(m.SourceFileLoader):
+    def source_to_code(self, data, path, *_, **__):
+        return __prsh_compile__(data.decode(), path)  # UTF-8, like scripts
+
+    def path_stats(self, path):
+        raise OSError  # no modification time: no cache
+
+loaders = m._get_supported_file_loaders() + [(PrshLoader, [".prsh"])]
+sys.path_hooks.insert(0, m.FileFinder.path_hook(*loaders))
+sys.path_importer_cache.clear()
+"#;
+
+/// `__prsh_compile__`: the code of a `.prsh` module, for `IMPORT_PRSH`.
+#[pyfunction]
+fn compile_module<'py>(py: Python<'py>, src: &str, path: &str) -> PyResult<Bound<'py, PyAny>> {
+    Ok(compile(py, src, path, false)?.1)
 }
 
 /// Sets `${0}`, `${1}`... and `sys.argv`, and where imports are looked up first.
@@ -100,9 +130,50 @@ pub fn set_argv(py: Python, argv: Vec<OsString>, path0: &str) -> PyResult<()> {
     Ok(())
 }
 
+/// `--check`: translates and compiles each file, without running it, and reports the errors.
+/// With `print` (`--translate`), also prints the Python, for linters.
+fn check(print: bool, files: &[OsString]) -> i32 {
+    Python::attach(|py| {
+        let mut code = 0;
+        for path in files {
+            let name = path.to_string_lossy();
+            let src = match std::fs::read_to_string(path) {
+                Ok(src) => src,
+                Err(e) => {
+                    code = fail(&format!("prsh: {name}: {e}"));
+                    continue;
+                }
+            };
+            match compile(py, &src, &name, false) {
+                Ok((python, _)) if print => print!("{python}"),
+                Ok(_) => {}
+                Err(e) => {
+                    report(py, e);
+                    code = code.max(1);
+                }
+            }
+        }
+        code
+    })
+}
+
 /// Translates and runs prsh code in `__main__`. `single` is the REPL mode, where expression
 /// values are printed.
 pub fn exec(py: Python, src: &str, filename: &str, single: bool) -> PyResult<()> {
+    let (_, compiled) = compile(py, src, filename, single)?;
+    let globals = py.import("__main__")?.dict();
+    py.import("builtins")?
+        .call_method1("exec", (compiled, globals))?;
+    Ok(())
+}
+
+/// Translates prsh code to Python and compiles it, without running it.
+fn compile<'py>(
+    py: Python<'py>,
+    src: &str,
+    filename: &str,
+    single: bool,
+) -> PyResult<(String, Bound<'py, PyAny>)> {
     let code = syntax::translate(src).map_err(|e| {
         let (line, col) = syntax::line_col(src, e.pos);
         let text = src.lines().nth(line - 1).unwrap_or("").to_string();
@@ -116,9 +187,7 @@ pub fn exec(py: Python, src: &str, filename: &str, single: bool) -> PyResult<()>
         b.call_method1("compile", (&code, filename, "exec"))
     };
     let compiled = compiled.inspect_err(|e| show_original_line(py, e, src))?;
-    let globals = py.import("__main__")?.dict();
-    b.call_method1("exec", (compiled, globals))?;
-    Ok(())
+    Ok((code, compiled))
 }
 
 /// A syntax error found by Python points into the translated code: show the user's line instead.

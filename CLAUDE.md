@@ -20,8 +20,8 @@ When there is a choice, prefer removing a feature or rule over adding one, and s
 - `nix build`: the package (`packages.default` in `flake.nix`), built in the sandbox, tests included. Slow for iterating: it rebuilds from scratch.
 - `cargo test`: everything. Run it inside `nix develop` so it links the flake's Python. Run one test with `cargo test <name>`, e.g. `cargo test pipes_and_redirections`.
   - Unit tests in `src/syntax.rs` (translator, shell parser) and `src/repl.rs` (completion context).
-  - `tests/scripts.rs` runs the real binary with `prsh -c` in a fresh directory, which is also `HOME`, and checks stdout, stderr and the exit code. Add a case here for any behaviour change.
-  - `tests/interactive.rs` drives the REPL through a pseudo-terminal (`forkpty`): prompt, multi-line blocks, paste, Ctrl-C/Ctrl-Z/fg, background jobs, `.prshrc`, editing keys, Ctrl-R, history, completion, Ctrl-Space. Its `expect()` waits for text in output with escape sequences stripped. Never run prsh by hand with the real `HOME`: it would write to the user's `~/.prsh_history`.
+  - `tests/scripts.rs` runs the real binary (mostly `prsh -c`, also script files, `.prsh` modules and `--check`) in a fresh directory, which is also `HOME`, and checks stdout, stderr and the exit code. Add a case here for any behaviour change.
+  - `tests/interactive.rs` drives the REPL through a pseudo-terminal (`forkpty`): prompt, multi-line blocks, paste, Ctrl-C/Ctrl-Z/fg, background jobs, `.prshrc`, editing keys, Ctrl-R, history, completion, Ctrl-Space and Ctrl-X. Its `expect()` waits for text in output with escape sequences stripped. Never run prsh by hand with the real `HOME`: it would write to the user's `~/.prsh_history`.
 - `cargo fmt` and `cargo clippy --all-targets`. Keep clippy at zero warnings.
 - **Versions:** the flake pins nixpkgs with `python315`. pyo3's newest release decides the newest Python it can link (check `max:` in pyo3-ffi's `build.rs`). libc stays on the stable 0.2 series.
 
@@ -46,8 +46,9 @@ Three steps, across three source files:
 
 `src/main.rs`:
 - starts Python itself (not pyo3's `auto-initialize`) with `Py_InitializeFromConfig`: Python's default config, so Python owns SIGINT and Ctrl-C raises `KeyboardInterrupt`, but with `code_debug_ranges = 0`, since columns in translated code don't match the user's line (tracebacks show the line without `^^^` markers);
-- installs `ShellError`, `__prsh_sh__` and `__prsh_env__` into the `builtins` module;
-- handles scripts, `-c` and stdin;
+- installs `ShellError`, `__prsh_sh__`, `__prsh_env__` and `__prsh_compile__` into the `builtins` module;
+- adds an import hook (`IMPORT_PRSH`, a few lines of Python) so `import name` finds `name.prsh` after `name.py`, compiled by `__prsh_compile__` and never cached in `__pycache__`;
+- handles scripts, `-c`, stdin, and `--check` / `--translate` (translate and compile without running; the latter prints the Python for linters);
 - maps exceptions to exit codes (an uncaught `ShellError` exits with its `.code`).
 
 `src/repl.rs` is the REPL, on reedline (emacs keys):
@@ -63,5 +64,6 @@ Three steps, across three source files:
 - **Children must start with default signals** (`yes | head` must terminate; tests check `SigBlk`/`SigIgn` are 0). Ignored signals are inherited. Python ignores SIGPIPE and SIGXFSZ: `init_python` gives SIGXFSZ its default back, and `Command` resets SIGPIPE in children.
 - **Python's `sys.stdout` is buffered.** `run::flush_python` runs before spawning, so output stays in order when redirected, and after each REPL command, so output without a final newline shows up at once.
 - **Environment writes go through `os.environ`** (`env_set`) so Python's cached copy stays in sync. Reads use `std::env::var_os`. Never call `std::env::set_var`.
+- **The import hook uses private Python API** (`_frozen_importlib_external`, `_get_supported_file_loaders`) to avoid importing `importlib.machinery` at startup (~0.6 ms). `source_to_code` takes `*_, **__` because its signature changed in 3.15. `path_stats` raising `OSError` is what turns off `__pycache__`. Check these when moving to a new Python.
 - **f-strings are opaque to the translator:** `$` inside `{}` isn't rewritten.
 - **reedline asks the terminal for the cursor position** (`ESC[6n`). The pty harness in `tests/interactive.rs` answers it; without an answer each prompt waits for a timeout.

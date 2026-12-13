@@ -430,6 +430,72 @@ fn script_files_stdin_and_imports() {
 }
 
 #[test]
+fn prsh_modules() {
+    let d = dir("modules");
+    let files = [
+        (
+            "helper.prsh",
+            "def hi(name):\n    return $(echo hi @name)\n\ndef fails():\n    $false\n",
+        ),
+        ("both.py", "which = 'py'\n"),
+        ("both.prsh", "which = 'prsh'\n"),
+        ("broken.prsh", "x = 1\n$(echo a && echo b)\n"),
+        (
+            "s.prsh",
+            "import helper, both\nprint(helper.hi('you'), both.which)\nhelper.fails()\n",
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(d.join(name), text).unwrap();
+    }
+    // `import` finds `.prsh` files, after `.py` ones; tracebacks show the module's lines.
+    let o = run_in(&d, &["s.prsh"], "");
+    assert_eq!((o.out.as_str(), o.code), ("hi you py\n", 1));
+    assert!(
+        o.err
+            .contains("helper.prsh\", line 5, in fails\n    $false\n"),
+        "{}",
+        o.err
+    );
+    let o = run_in(&d, &["-c", "import broken"], "");
+    assert!(o.err.contains("broken.prsh\", line 2") && o.err.contains("&& is not supported"));
+    // Their translation isn't cached: a newer prsh may translate them differently.
+    let cached: Vec<_> = std::fs::read_dir(d.join("__pycache__"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        cached
+            .iter()
+            .all(|f| f.file_name().to_string_lossy().starts_with("both."))
+    );
+}
+
+#[test]
+fn check_and_translate() {
+    let d = dir("check");
+    std::fs::write(d.join("ok.prsh"), "for s in ['a']:\n    $(touch @s)\n").unwrap();
+    std::fs::write(d.join("bad.prsh"), "x = 1\n$(echo hi && echo no)\n").unwrap();
+    std::fs::write(d.join("py.prsh"), "if True\n    pass\n").unwrap();
+    // Nothing runs.
+    let o = run_in(&d, &["--check", "ok.prsh"], "");
+    assert_eq!((o.out.as_str(), o.err.as_str(), o.code), ("", "", 0));
+    assert!(!d.join("a").exists());
+    // prsh's errors and Python's, with the file and line.
+    let o = run_in(&d, &["--check", "ok.prsh", "bad.prsh", "py.prsh"], "");
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("\"bad.prsh\", line 2") && o.err.contains("&& is not supported"));
+    assert!(o.err.contains("\"py.prsh\", line 1") && o.err.contains("expected ':'"));
+    // The Python it becomes, line for line, for linters.
+    let o = run_in(&d, &["--translate", "ok.prsh"], "");
+    assert_eq!(
+        o.out,
+        "for s in ['a']:\n    __prsh_sh__(0, \"touch @s\", s)\n"
+    );
+    assert_eq!(run_in(&d, &["--check"], "").code, 2);
+}
+
+#[test]
 fn bytes_that_are_not_utf8_survive() {
     ok(
         "bytes",

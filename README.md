@@ -28,11 +28,12 @@ Version 0.1.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   commands, failures as exceptions.
-- [x] Scripts, `-c` and stdin, with tracebacks that show your own lines.
+- [x] Scripts, `-c` and stdin, with tracebacks that show your own lines; `--check` and
+  `--translate` for build checks and linters.
 - [x] The interactive shell: multi-line blocks, completion, history, Ctrl-R, Ctrl-Space and
   Ctrl-X, job control (Ctrl-Z, `fg`, `bg`), terminal integration.
 - [x] A Nix package (`nix build`), tested in the Nix sandbox.
-- [ ] Importing `.prsh` files from other files: today only `.py` modules can be imported.
+- [x] Importing `.prsh` files as modules.
 - [ ] Daily use as the main interactive shell for a while.
 - [ ] A tagged release, and a package in nixpkgs.
 
@@ -93,7 +94,18 @@ Version 0.1.
 prsh                      # interactive shell
 prsh script.prsh a b      # run a script; works with a #!/usr/bin/env prsh shebang
 prsh -c 'code' a b        # run code given on the command line
+prsh --check *.prsh       # check scripts without running them (syntax errors, exit code 1)
+prsh --translate s.prsh   # print the Python a script becomes, line for line
 ```
+- **Linters:** `--check` finds syntax errors only. For undefined names and typos, run a Python
+  linter on the translated code, telling it about prsh's own names. Line numbers are yours,
+  columns are the translated code's:
+  ```bash
+  prsh --translate s.prsh | PYFLAKES_BUILTINS=__prsh_sh__,__prsh_env__,ShellError pyflakes
+  ```
+- **Modules:** `import name` also finds `name.prsh`, next to the script or anywhere on
+  `sys.path`, so helpers that use `$` can be shared. A `name.py` in the same folder wins.
+  `.prsh` modules are translated on each import, never cached in `__pycache__`.
 - **`~/.prshrc`** is run by interactive shells only, in the prompt's namespace. Put your imports
   and helper functions there.
 - **History** is saved to `~/.prsh_history` after each command, one entry per line (newlines

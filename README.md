@@ -1,5 +1,8 @@
 # prsh
 
+> **Disclaimer:** prsh is nearly 100% vibe coded: all of its code was written by an AI (Claude), from my
+> instructions. I just wanted something I could quickly start using for my personal use.
+
 A shell where the language is Python. Shell commands are written with `$`, everything else is
 plain Python, and any valid Python program runs unchanged.
 
@@ -19,6 +22,19 @@ ${EDITOR} = "vim"                       # environment variables
 
 prsh keeps bash's speed and minimalism, with Python for all the logic. The parsing, process
 launching and line editing are written in Rust. Python only runs your own code.
+
+## Status
+Version 0.1.
+
+- [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
+  commands, failures as exceptions.
+- [x] Scripts, `-c` and stdin, with tracebacks that show your own lines.
+- [x] The interactive shell: multi-line blocks, completion, history, Ctrl-R, Ctrl-Space and
+  Ctrl-X, job control (Ctrl-Z, `fg`, `bg`), terminal integration.
+- [x] A Nix package (`nix build`), tested in the Nix sandbox.
+- [ ] Importing `.prsh` files from other files: today only `.py` modules can be imported.
+- [ ] Daily use as the main interactive shell for a while.
+- [ ] A tagged release, and a package in nixpkgs.
 
 ## The rules
 
@@ -81,7 +97,7 @@ prsh -c 'code' a b        # run code given on the command line
 - **`~/.prshrc`** is run by interactive shells only, in the prompt's namespace. Put your imports
   and helper functions there.
 - **History** is saved to `~/.prsh_history` after each command, one entry per line (newlines
-  inside a block are written `<\n>`).
+  inside a block are written `<\n>`). The file is created readable only by you.
 - **Enter** runs what you typed, wherever the cursor is, as soon as it's complete, even a
   one-line block like `for f in $ls.splitlines(): print(f)`. It adds a line instead (indented
   automatically) when the input isn't finished: an open bracket or quote, a line ending with `:`,

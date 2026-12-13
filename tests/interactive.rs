@@ -1,6 +1,7 @@
 //! Drives the interactive shell through a pseudo-terminal, like a user typing in foot.
 
 use std::ffi::CString;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -232,8 +233,18 @@ fn everyday_session() {
     p.send("print('o' + 'ne')\rprint('t' + 'wo')\r");
     p.expect("one");
     p.expect("two");
+    // A directory's name can't send escape sequences to the terminal.
+    p.line("import os; os.mkdir('a\\x1bb'); os.chdir('a\\x1bb')");
+    p.expect(":a?b]@ ");
     p.line("exit(3)");
+    let home = p.home.clone();
     assert_eq!(p.exit_code(), 3);
+    let history = std::fs::metadata(home.join(".prsh_history")).unwrap();
+    assert_eq!(
+        history.permissions().mode() & 0o777,
+        0o600,
+        "history is private"
+    );
 }
 
 #[test]

@@ -11,6 +11,7 @@ use reedline::{
 use std::borrow::Cow;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 pub fn run() -> i32 {
@@ -29,7 +30,14 @@ pub fn run() -> i32 {
         }
     });
 
-    let history = match FileBackedHistory::with_file(10_000, home.join(".prsh_history")) {
+    // Created readable only by the user, like bash's: commands can hold secrets.
+    let file = home.join(".prsh_history");
+    let _ = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(&file);
+    let history = match FileBackedHistory::with_file(10_000, file) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("prsh: {e}");
@@ -180,16 +188,15 @@ impl Prompt for ShellPrompt {
     }
 }
 
-/// The current directory as shown in the prompt: `~` or its last component.
+/// The current directory as shown in the prompt and the title: `~` or its last component, with
+/// control characters, which the terminal would act on, shown as `?`.
 fn short_dir() -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
     if std::env::var_os("HOME").is_some_and(|h| cwd == h) {
         return "~".into();
     }
-    cwd.file_name().map_or_else(
-        || cwd.to_string_lossy().into_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    )
+    let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy();
+    name.replace(char::is_control, "?")
 }
 
 fn osc(seq: &str) {

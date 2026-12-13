@@ -42,7 +42,8 @@ launching and line editing are written in Rust. Python only runs your own code.
    Tracebacks show the lines you wrote, without Python's `^^^` column markers.
 3. **No word splitting.** An inserted value is always exactly one argument, even if it contains
    spaces. The only exception is a list or tuple, which gives one argument per element:
-   `$(rm @files)`. `None` is an error. Other values are converted with `str()`.
+   `$(rm @files)`. `None` is an error. `bytes` are passed as they are. Other values are converted
+   with `str()`.
 4. **Python decides when.** Each `$...` is rewritten into a function call, and Python runs it when
    it reaches it, with the current values of `@...`: `for i in range(3): $(echo @i)`.
 

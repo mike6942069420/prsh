@@ -301,9 +301,7 @@ fn context(s: &str) -> Ctx {
                     i += 1;
                 }
                 b'$' if next != Some(b'{') => {
-                    if !s[i + 1..]
-                        .contains(|c: char| c.is_whitespace() || "()[]{},:;'\"#|&<>".contains(c))
-                    {
+                    if !b[i + 1..].iter().any(|&c| syntax::ends_py_word(c)) {
                         return Ctx::Command(i + 1);
                     }
                 }

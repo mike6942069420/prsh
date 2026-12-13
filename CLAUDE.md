@@ -31,7 +31,7 @@ Three steps, across three source files:
 
 1. **`src/syntax.rs` (before running):** `translate()` rewrites prsh source into Python, keeping every line on the same line number so tracebacks point at the user's code.
    - `$word` / `$(...)` become `__prsh_sh__(mode, "shell text", slot0, slot1, ...)`.
-   - `${NAME}` becomes `__prsh_env__["NAME"]`. Assignment, `+=` and `del` therefore work through normal Python subscripting.
+   - `${NAME}` becomes `__prsh_env__["NAME"]`. Assignment and `+=` therefore work through normal Python subscripting; assigning `None` unsets.
    - `mode` is `RUN` (the command is a whole statement: output goes to the terminal), `CAPTURE` (its value is used: stdout is returned) or `BACKGROUND` (trailing `&`).
    - Slots are the Python expressions inside the block (`@name`, `@(expr)`, nested `$...`), in order of appearance.
    - The same shell parser (`Sc::shell`) runs again at run time on the shell text (`parse()`), and reads the slot values from Python in the same order. That's why the translator emits the raw text and never a serialized AST.

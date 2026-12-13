@@ -176,7 +176,7 @@ ${FOO} = 5
 print(repr(${FOO}), $(sh -c 'echo $FOO'), $(printf %s ${FOO}))
 ${FOO} += "x"
 print(${FOO})
-del ${FOO}
+${FOO} = None
 print(${FOO})
 ${FOO} = "y"
 ${FOO} = None
@@ -196,6 +196,7 @@ print(${FOO}, ${0}, ${1}, ${2}, ${3})
         "${NOPE_NOT_SET} is not set",
     );
     fails("args_read_only", "${1} = 'x'", 1, "read-only");
+    fails("no_del", "del ${HOME}", 1, "can't delete item");
 }
 
 #[test]
@@ -286,6 +287,10 @@ for cmd in (["nosuchcmd_xyz"], ["./f"], ["sh", "-c", "kill -9 $$"]):
         $(@cmd)
     except ShellError as e:
         print(e.code, e)
+try:
+    $(cat < missing_xyz)
+except ShellError as e:
+    print(e.code, e)
 $(cd /nonexistent_dir_xyz)
 "#;
     let d = dir("failures");
@@ -296,7 +301,8 @@ $(cd /nonexistent_dir_xyz)
                     pipefail 1 ['false']\n\
                     127 command not found: nosuchcmd_xyz\n\
                     126 permission denied: ./f\n\
-                    137 'sh -c kill -9 $$' was killed by signal 9 (Killed)\n";
+                    137 'sh -c kill -9 $$' was killed by signal 9 (Killed)\n\
+                    1 cat: missing_xyz: No such file or directory (os error 2)\n";
     assert_eq!(o.out, expected, "{}", o.err);
     assert_eq!(o.code, 1);
     assert!(o.err.contains("cd: /nonexistent_dir_xyz"), "{}", o.err);

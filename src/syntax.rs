@@ -93,7 +93,7 @@ fn is_term(c: u8) -> bool {
 }
 
 /// Characters that end a `$word` written in Python code.
-fn ends_py_word(c: u8) -> bool {
+pub fn ends_py_word(c: u8) -> bool {
     is_term(c)
         || matches!(
             c,

@@ -108,17 +108,14 @@ fn home(py: Python) -> PyResult<OsString> {
 
 /// Sets (or with `None` removes) an environment variable through `os.environ`, so Python's
 /// view stays in sync with the real environment.
-fn env_set(py: Python, name: &str, value: Option<&Bound<PyAny>>) -> PyResult<()> {
+fn env_set(py: Python, name: &str, value: &Bound<PyAny>) -> PyResult<()> {
     let environ = py.import("os")?.getattr("environ")?;
-    match value {
-        None => {
-            environ.call_method1("pop", (name, py.None()))?;
-        }
-        Some(v) if v.is_none() => {
-            environ.call_method1("pop", (name, py.None()))?;
-        }
-        Some(v) if v.is_instance_of::<PyString>() => environ.set_item(name, v)?,
-        Some(v) => environ.set_item(name, v.str()?)?,
+    if value.is_none() {
+        environ.call_method1("pop", (name, py.None()))?;
+    } else if value.is_instance_of::<PyString>() {
+        environ.set_item(name, value)?;
+    } else {
+        environ.set_item(name, value.str()?)?;
     }
     Ok(())
 }
@@ -137,11 +134,7 @@ impl Env {
         if name.bytes().all(|c| c.is_ascii_digit()) {
             return Err(PyTypeError::new_err("script arguments are read-only"));
         }
-        env_set(py, name, Some(value))
-    }
-
-    fn __delitem__(&self, py: Python, name: &str) -> PyResult<()> {
-        env_set(py, name, None)
+        env_set(py, name, value)
     }
 }
 
@@ -412,7 +405,20 @@ fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<Py
             Ok(c)
         };
         // The Command (and the parent's copies of the pipe ends) is dropped right after spawning.
-        match setup().and_then(|mut c| c.spawn()) {
+        let name = p.args[0].to_string_lossy();
+        let spawned = match setup() {
+            Ok(mut c) => c.spawn().map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => {
+                    shell_error(py, format!("command not found: {name}"), 127, &p.args)
+                }
+                io::ErrorKind::PermissionDenied => {
+                    shell_error(py, format!("permission denied: {name}"), 126, &p.args)
+                }
+                _ => shell_error(py, format!("{name}: {e}"), 1, &p.args),
+            }),
+            Err(e) => Err(shell_error(py, format!("{name}: {e}"), 1, &p.args)),
+        };
+        match spawned {
             Ok(child) => {
                 let pid = child.id() as i32;
                 if let Some(t) = term {
@@ -429,16 +435,7 @@ fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<Py
                 pids.push(pid);
             }
             Err(e) => {
-                let name = p.args[0].to_string_lossy();
-                failure = Some(match e.kind() {
-                    io::ErrorKind::NotFound if !e.to_string().contains(':') => {
-                        shell_error(py, format!("command not found: {name}"), 127, &p.args)
-                    }
-                    io::ErrorKind::PermissionDenied if !e.to_string().contains(':') => {
-                        shell_error(py, format!("permission denied: {name}"), 126, &p.args)
-                    }
-                    _ => shell_error(py, format!("{name}: {e}"), 1, &p.args),
-                });
+                failure = Some(e);
                 break;
             }
         }
@@ -601,11 +598,7 @@ fn take_job(py: Python, args: &[OsString]) -> PyResult<Job> {
     let idx = match args.get(1) {
         None => jobs.len().checked_sub(1),
         Some(a) => {
-            let id: usize = a
-                .to_string_lossy()
-                .trim_start_matches('%')
-                .parse()
-                .unwrap_or(0);
+            let id: usize = a.to_string_lossy().parse().unwrap_or(0);
             jobs.iter().position(|j| j.id == id)
         }
     };
@@ -678,10 +671,10 @@ fn cd(py: Python, args: &[OsString]) -> PyResult<()> {
     std::env::set_current_dir(&target)
         .map_err(|e| simple_error(py, format!("cd: {}: {e}", target.to_string_lossy())))?;
     if let Some(old) = old {
-        env_set(py, "OLDPWD", Some(&old.into_pyobject(py)?.into_any()))?;
+        env_set(py, "OLDPWD", &old.into_pyobject(py)?.into_any())?;
     }
     if let Ok(new) = std::env::current_dir() {
-        env_set(py, "PWD", Some(&new.into_pyobject(py)?.into_any()))?;
+        env_set(py, "PWD", &new.into_pyobject(py)?.into_any())?;
     }
     Ok(())
 }

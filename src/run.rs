@@ -448,8 +448,11 @@ fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<Py
     }
 
     if mode == BACKGROUND && failure.is_none() {
-        let id = add_job(pgid.max(pids[0]), pids.clone(), text.to_string());
-        println!("[{id}] {}", pids[pids.len() - 1]);
+        // A job number only means something where `fg` works: in the interactive shell.
+        if TERM.get().is_some() {
+            let id = add_job(pgid.max(pids[0]), pids.clone(), text.to_string());
+            println!("[{id}] {}", pids[pids.len() - 1]);
+        }
         return Ok(py.None());
     }
 

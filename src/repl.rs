@@ -126,8 +126,10 @@ pub fn run() -> i32 {
                     run::flush_python(py);
                     r
                 });
-                if let Err(Outcome::Exit(code)) = outcome {
-                    return code;
+                match outcome {
+                    Err(Outcome::Exit(code)) => return code,
+                    Err(Outcome::Interrupted) => println!(), // after the terminal's ^C
+                    _ => {}
                 }
             }
             Ok(Signal::CtrlD) => return 0,

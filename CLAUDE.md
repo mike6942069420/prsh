@@ -51,7 +51,7 @@ Three steps, across three source files:
 - installs `ShellError`, `__prsh_sh__`, `__prsh_env__` and `__prsh_compile__` into the `builtins` module;
 - adds an import hook (`IMPORT_PRSH`, a few lines of Python) so `import name` finds `name.prsh` after `name.py`, compiled by `__prsh_compile__` and never cached in `__pycache__`;
 - handles scripts, `-c`, stdin, and `--check` / `--translate` (translate and compile without running; the latter prints the Python for linters);
-- maps exceptions to exit codes (an uncaught `ShellError` exits with its `.code`).
+- maps exceptions to exit codes (an uncaught `ShellError` exits with its `.code`); an uncaught `KeyboardInterrupt` prints nothing, and a script then kills itself with SIGINT so callers (a bash loop) stop too.
 
 `src/repl.rs` is the REPL, on reedline (emacs keys):
 - Enter: the key is bound to `ExecuteHostCommand`, so `read_line` returns `Signal::HostCommand` with the editor suspended, and `enter()` decides. If `unfinished()` (open bracket or quote, a line ending with `:` that `codeop` says can continue, or an indented last line; a blank last line always runs), it inserts a newline plus indentation and `read_line` resumes. Otherwise it trims the buffer and sets `with_immediately_accept(true)`, so the next `read_line` submits it and reedline saves it to history. There is no `Validator`;

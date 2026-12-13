@@ -2,7 +2,7 @@ mod repl;
 mod run;
 mod syntax;
 
-use pyo3::exceptions::{PySyntaxError, PySystemExit};
+use pyo3::exceptions::{PyKeyboardInterrupt, PySyntaxError, PySystemExit};
 use pyo3::prelude::*;
 use std::ffi::OsString;
 use std::io::Read;
@@ -55,7 +55,7 @@ fn main() {
             }
         }
     };
-    exit(code);
+    exit(Some(code));
 }
 
 fn fail(msg: &str) -> i32 {
@@ -222,10 +222,15 @@ pub enum Outcome {
     Exit(i32),
     /// An exception was printed; the value is the exit code a script would use.
     Error(i32),
+    /// Ctrl-C (an uncaught `KeyboardInterrupt`): nothing is printed, as in bash.
+    Interrupted,
 }
 
 /// Prints an exception like Python does and tells what it means for the exit code.
 pub fn report(py: Python, err: PyErr) -> Outcome {
+    if err.is_instance_of::<PyKeyboardInterrupt>(py) {
+        return Outcome::Interrupted;
+    }
     let v = err.value(py);
     if err.is_instance_of::<PySystemExit>(py) {
         let code = v.getattr("code").ok();
@@ -259,18 +264,26 @@ fn run_script(src: &str, filename: &str, argv: Vec<OsString>, path0: &str) -> i3
             Ok(()) => 0,
             Err(e) => match report(py, e) {
                 Outcome::Exit(c) | Outcome::Error(c) => c,
+                Outcome::Interrupted => exit(None),
             },
         }
     })
 }
 
-/// Runs Python's exit handlers and flushes its output before leaving.
-fn exit(code: i32) -> ! {
+/// Runs Python's exit handlers and flushes its output before leaving. `None` is Ctrl-C: prsh then
+/// dies of SIGINT like the command it stopped, so a caller such as a bash loop stops too.
+fn exit(code: Option<i32>) -> ! {
     Python::attach(|py| {
         if let Ok(atexit) = py.import("atexit") {
             let _ = atexit.call_method0("_run_exitfuncs");
         }
         run::flush_python(py);
     });
-    std::process::exit(code)
+    if code.is_none() {
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::kill(libc::getpid(), libc::SIGINT);
+        }
+    }
+    std::process::exit(code.unwrap_or(130))
 }

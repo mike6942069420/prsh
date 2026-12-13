@@ -253,7 +253,7 @@ fn ctrl_c_and_ctrl_z() {
     p.line("$(sleep 30)");
     p.pause(300);
     p.send("\x03");
-    p.expect("KeyboardInterrupt");
+    p.expect("^C\n[tester@"); // no traceback: the prompt comes back
     p.line("print('after' + ' sleep')");
     p.expect("after sleep");
     // Ctrl-Z and Ctrl-\\ don't stop or kill the shell while it runs Python code.
@@ -263,7 +263,7 @@ fn ctrl_c_and_ctrl_z() {
     p.send("\x1a\x1c");
     p.pause(300);
     p.send("\x03");
-    p.expect("KeyboardInterrupt");
+    p.expect("^C\n[tester@"); // no traceback: the prompt comes back
     // Programs get the default signals, as in a script.
     p.line("$(grep -E '^Sig(Blk|Ign)' /proc/self/status)");
     p.expect("SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n");

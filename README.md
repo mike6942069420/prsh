@@ -81,7 +81,8 @@ Version 0.2.
 - **Pipes and redirections:** `|`, `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`, and `<<< @text` (a
   Python string as stdin).
 - **Background:** a trailing `&` runs the command in the background. It's only allowed on a
-  command that is a statement on its own.
+  command that is a statement on its own. The interactive shell shows its job number (`[1] 4242`)
+  for `fg`; a script shows nothing.
 - **Not supported on purpose:** `;`, `&&` and `||` (use separate `$()` lines, which already stop
   at a failure, and `try`), heredocs, brace expansion, `FOO=1 cmd` (use `$(env FOO=1 cmd)`).
 
@@ -90,7 +91,9 @@ Version 0.2.
   `OLDPWD`.
 - **Job control** (interactive only): Ctrl-Z suspends the running command, `$jobs` lists the
   jobs, `$fg` / `$(fg 2)` resumes one in the foreground, and `$bg` resumes one in the background.
-- **Exit** with `exit()` or Ctrl-D. Ctrl-C stops the running command or Python code.
+- **Exit** with `exit()` or Ctrl-D. Ctrl-C stops the running command or Python code, without a
+  traceback: the prompt comes back, and a script ends as if killed by Ctrl-C, like bash. To clean
+  up first, catch `KeyboardInterrupt`.
 
 ## Usage
 ```bash

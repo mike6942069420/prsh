@@ -1,6 +1,7 @@
 //! Runs the real binary on scripts and checks stdout, stderr and the exit code.
 
 use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -41,7 +42,11 @@ fn run_in(d: &PathBuf, args: &[&str], stdin: &str) -> Out {
     Out {
         out: String::from_utf8_lossy(&o.stdout).into_owned(),
         err: String::from_utf8_lossy(&o.stderr).into_owned(),
-        code: o.status.code().unwrap_or(-1),
+        // like a shell's $?: 128 + the signal that killed it
+        code: o
+            .status
+            .code()
+            .unwrap_or_else(|| 128 + o.status.signal().unwrap()),
     }
 }
 
@@ -342,12 +347,14 @@ fn exit_codes() {
     fails("sys_exit", "import sys; sys.exit(5)", 5, "");
     fails("exit_message", "exit('bye')", 1, "bye");
     ok("exit_zero", "print('a'); exit()\nprint('b')", "a\n");
-    fails(
-        "sigint_child",
-        "$(sh -c 'kill -INT $$')",
-        1,
-        "KeyboardInterrupt",
+    // Ctrl-C (here a command killed by SIGINT): nothing printed, and prsh dies of SIGINT too.
+    let o = prsh("sigint", "$(sh -c 'kill -INT $$')\nprint('not reached')");
+    assert_eq!((o.out.as_str(), o.err.as_str(), o.code), ("", "", 130));
+    let o = prsh(
+        "sigint_caught",
+        "try:\n    $(sh -c 'kill -INT $$')\nexcept KeyboardInterrupt:\n    print('caught')",
     );
+    assert_eq!((o.out.as_str(), o.code), ("caught\n", 0));
 }
 
 #[test]
@@ -418,12 +425,10 @@ $(sleep 0.1 &)
 "#;
     let o = run_in(&d, &["-c", code], "");
     assert_eq!(o.code, 0, "{}", o.err);
-    assert!(
-        o.out.starts_with(
-            "sub True True\nTrue\nTrue\ncd can't be used in a pipeline\njobs: no job control outside the interactive shell\n[1] "
-        ),
-        "{}",
-        o.out
+    // No `[1] <pid>` for the background command: job numbers are for the interactive shell.
+    assert_eq!(
+        o.out,
+        "sub True True\nTrue\nTrue\ncd can't be used in a pipeline\njobs: no job control outside the interactive shell\n"
     );
 }
 

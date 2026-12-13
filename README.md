@@ -103,10 +103,11 @@ prsh -c 'code' a b        # run code given on the command line
   `foot.ini`.
 
 ## Building
-The Nix flake provides the toolchain and Python (`nix develop`).
+The Nix flake provides the toolchain and Python (`nix develop`), and the package (`nix build`).
 ```bash
 cargo build --release
 cargo test        # unit tests, scripts (tests/scripts.rs) and real terminal sessions (tests/interactive.rs)
+nix build         # ./result/bin/prsh, built and tested in the Nix sandbox
 ```
 
 ## License

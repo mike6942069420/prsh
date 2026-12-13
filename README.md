@@ -3,8 +3,9 @@
 > **Disclaimer:** prsh is nearly 100% vibe coded: all of its code was written by an AI (Claude), from my
 > instructions. I just wanted something I could quickly start using for my personal use.
 
-A shell where the language is Python. Shell commands are written with `$`, everything else is
-plain Python, and any valid Python program runs unchanged.
+prsh (Python + Rust shell, pronounced "psh", /pʃ/) is a shell where the language is Python. Shell
+commands are written with `$`, everything else is plain Python, and any valid Python program runs
+unchanged.
 
 ```python
 files = $(ls *.rs)                      # capture a command's output as a str

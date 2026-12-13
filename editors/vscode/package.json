@@ -1,0 +1,28 @@
+{
+  "name": "prsh",
+  "displayName": "prsh",
+  "description": "Syntax highlighting for prsh, a shell whose language is Python",
+  "version": "0.1.1",
+  "publisher": "prsh",
+  "license": "GPL-3.0-only",
+  "icon": "icon.png",
+  "keywords": ["prsh", "shell", "python"],
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "prsh",
+        "aliases": ["prsh"],
+        "extensions": [".prsh"],
+        "filenames": [".prshrc"],
+        "firstLine": "^#!.*\\bprsh\\b",
+        "configuration": "./language-configuration.json",
+        "icon": { "light": "./icon.png", "dark": "./icon.png" }
+      }
+    ],
+    "grammars": [
+      { "language": "prsh", "scopeName": "source.prsh", "path": "./syntaxes/prsh.tmLanguage.json" }
+    ]
+  }
+}

@@ -1,0 +1,99 @@
+{
+  "$comment": "Python, plus prsh's `$` and `@` (README: The rules). The prsh rules are injected so they also apply inside Python's brackets, but not in strings, comments, f-strings (prsh leaves those alone) or shell text.",
+  "name": "prsh",
+  "scopeName": "source.prsh",
+  "patterns": [{ "include": "source.python" }],
+  "injections": {
+    "L:source.prsh -string -comment -meta.fstring -(meta.embedded.shell.prsh -meta.embedded.python.prsh)": {
+      "patterns": [{ "include": "#env" }, { "include": "#command" }, { "include": "#py-word" }]
+    }
+  },
+  "repository": {
+    "env": {
+      "match": "(\\$\\{)([0-9]+|[A-Za-z_\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}]*)(\\})",
+      "captures": {
+        "1": { "name": "punctuation.definition.variable.begin.prsh" },
+        "2": { "name": "variable.other.environment.prsh" },
+        "3": { "name": "punctuation.definition.variable.end.prsh" }
+      }
+    },
+    "command": {
+      "name": "meta.embedded.shell.prsh",
+      "begin": "\\$\\(",
+      "end": "\\)",
+      "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.prsh" } },
+      "endCaptures": { "0": { "name": "punctuation.section.embedded.end.prsh" } },
+      "patterns": [{ "include": "#shell" }]
+    },
+    "py-word": {
+      "$comment": "`$word` in Python: ends at a space or one of ()[]{},:;'\"#|&<>, or before a method call.",
+      "match": "(\\$)((?:[^\\s|&;<>()\\[\\]{},:'\"#.]|\\.(?![A-Za-z_\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}]*\\())+)",
+      "captures": {
+        "1": { "name": "punctuation.section.embedded.begin.prsh" },
+        "2": { "name": "entity.name.function.prsh" }
+      }
+    },
+    "shell": {
+      "patterns": [
+        {
+          "$comment": "$, @, ~ and # are special only at the start of a word.",
+          "match": "(?<=[^\\s|&;<>(])[$@~#]"
+        },
+        { "name": "comment.line.number-sign.prsh", "match": "#.*$" },
+        { "name": "invalid.illegal.prsh", "match": "\\|\\||&&|;|<<(?!<)|(?<!2)>&|\\(" },
+        { "name": "keyword.operator.redirect.prsh", "match": "(?<![^\\s|&;<>(])2>(?:&1|>)?|<<<|>>|<|>" },
+        { "name": "keyword.operator.pipe.prsh", "match": "\\|" },
+        { "name": "keyword.operator.background.prsh", "match": "&" },
+        {
+          "match": "(?:(?<=\\$\\()|(?<=\\|))\\s*([^\\s|&;<>()'\"\\\\$@#~][^\\s|&;<>()'\"\\\\]*)",
+          "captures": { "1": { "name": "entity.name.function.prsh" } }
+        },
+        { "include": "#env" },
+        { "include": "#command" },
+        {
+          "$comment": "`$word` in a command: ends at a space, one of ()|&;<> or a quote.",
+          "match": "(\\$)([^\\s|&;<>()'\"]+)",
+          "captures": {
+            "1": { "name": "punctuation.section.embedded.begin.prsh" },
+            "2": { "name": "entity.name.function.prsh" }
+          }
+        },
+        { "include": "#slot" },
+        { "name": "variable.language.tilde.prsh", "match": "~" },
+        { "name": "string.quoted.single.prsh", "begin": "'", "end": "'" },
+        {
+          "name": "string.quoted.double.prsh",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.prsh", "match": "\\\\[\"\\\\$@]" },
+            { "include": "#env" },
+            { "include": "#command" },
+            { "include": "#slot" }
+          ]
+        },
+        { "name": "constant.character.escape.prsh", "match": "\\\\." },
+        { "name": "keyword.operator.glob.prsh", "match": "[*?\\[\\]]" }
+      ]
+    },
+    "slot": {
+      "patterns": [
+        {
+          "name": "meta.embedded.python.prsh",
+          "begin": "@\\(",
+          "end": "\\)",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.prsh" } },
+          "endCaptures": { "0": { "name": "punctuation.section.embedded.end.prsh" } },
+          "patterns": [{ "include": "source.python" }]
+        },
+        {
+          "match": "(@)([A-Za-z_\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}]*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.variable.prsh" },
+            "2": { "name": "variable.other.prsh" }
+          }
+        }
+      ]
+    }
+  }
+}

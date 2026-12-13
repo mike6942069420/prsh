@@ -4,22 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-#dirs = "6.0.0"
-#tokio = { version = "1.49.0", features = ["full"] }
-pyo3 = { version = "0.27.2", features = ["auto-initialize"] }
-#rustyline =  { version = "17.0.2", features = ["with-file-history"] }
-termion = "4.0.6"
-
-[profile.dev]
-opt-level = 0           # Default: no optimization, fast compile for debugging
-debug = true            # Include debug info for better debugging
-overflow-checks = true  # Enable overflow checks to catch integer overflows
+pyo3 = "0.30"
+reedline = "0.53"
+lscolors = "0.21"
+glob = "0.3"
+libc = "0.2"
 
 [profile.release]
-opt-level = 3           # Max speed optimizations
-lto = true              # Link Time Optimization for better global optimization
-codegen-units = 1       # Single codegen unit for better optimization (slower compile)
-panic = "abort"         # Abort on panic to reduce binary size and improve performance
-debug = false           # Strip debug info for smaller binary
-overflow-checks = false # Disable overflow checks in release builds for performance
-strip = true            # Strip debug symbols to reduce binary size
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,67 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+`prsh` is a shell whose language is Python. The rules users see are in [README.md](README.md). Treat that file as the spec and keep it in sync with behaviour changes.
+
+The owner's design priorities, in order:
+- a few simple rules that everything else follows from;
+- the least code;
+- speed.
+
+When there is a choice, prefer removing a feature or rule over adding one, and say so when proposing something.
+
+## Commands
+
+- `nix develop`: dev shell with rustup and `python314`. pyo3 links against that Python.
+- `cargo build` / `cargo run`, or `cargo build --release`.
+- `make build`: release build with `-C target-cpu=native`, so the binary isn't portable.
+- `cargo test`: everything. Run it inside `nix develop` so it links the flake's Python. Run one test with `cargo test <name>`, e.g. `cargo test pipes_and_redirections`.
+  - Unit tests in `src/syntax.rs` (translator, shell parser) and `src/repl.rs` (completion context).
+  - `tests/scripts.rs` runs the real binary with `prsh -c` in a fresh directory, which is also `HOME`, and checks stdout, stderr and the exit code. Add a case here for any behaviour change.
+  - `tests/interactive.rs` drives the REPL through a pseudo-terminal (`forkpty`): prompt, multi-line blocks, paste, Ctrl-C/Ctrl-Z/fg, background jobs, `.prshrc`, editing keys, Ctrl-R, history, completion. Its `expect()` waits for text in output with escape sequences stripped. Never run prsh by hand with the real `HOME`: it would write to the user's `~/.prsh_history`.
+- `make format`: `cargo fmt` + `cargo clippy`. Keep clippy at zero warnings.
+- **Versions:** the flake pins nixpkgs with `python315`. pyo3's newest release decides the newest Python it can link (check `max:` in pyo3-ffi's `build.rs`). libc stays on the stable 0.2 series.
+
+## Architecture
+
+Three steps, across three source files:
+
+1. **`src/syntax.rs` (before running):** `translate()` rewrites prsh source into Python, keeping every line on the same line number so tracebacks point at the user's code.
+   - `$word` / `$(...)` become `__prsh_sh__(mode, "shell text", slot0, slot1, ...)`.
+   - `${NAME}` becomes `__prsh_env__["NAME"]`. Assignment, `+=` and `del` therefore work through normal Python subscripting.
+   - `mode` is `RUN` (the command is a whole statement: output goes to the terminal), `CAPTURE` (its value is used: stdout is returned) or `BACKGROUND` (trailing `&`).
+   - Slots are the Python expressions inside the block (`@name`, `@(expr)`, nested `$...`), in order of appearance.
+   - The same shell parser (`Sc::shell`) runs again at run time on the shell text (`parse()`), and reads the slot values from Python in the same order. That's why the translator emits the raw text and never a serialized AST.
+2. **Python** runs the translated code in `__main__`, so ordering, loops and the values of slots come from normal Python evaluation.
+3. **`src/run.rs` (when Python reaches the call):** `__prsh_sh__` does the shell work:
+   - expands words (globs via the `glob` crate, `~`, env vars, list splatting);
+   - opens redirections and wires pipes (`std::io::pipe`);
+   - spawns with `std::process::Command`;
+   - waits with raw `libc::waitpid`, with the GIL released (`py.detach`);
+   - turns statuses into `ShellError` / `KeyboardInterrupt`, with pipefail semantics and SIGPIPE of non-last commands ignored;
+   - implements the builtins (`cd`, `jobs`, `fg`, `bg`).
+
+`src/main.rs`:
+- starts Python itself with `Py_InitializeEx(1)` (not pyo3's `auto-initialize`) so Python owns SIGINT and Ctrl-C raises `KeyboardInterrupt`;
+- installs `ShellError`, `__prsh_sh__` and `__prsh_env__` into the `builtins` module;
+- handles scripts, `-c` and stdin;
+- maps exceptions to exit codes (an uncaught `ShellError` exits with its `.code`).
+
+`src/repl.rs` is the REPL, on reedline (emacs keys):
+- Enter: the key is bound to `ExecuteHostCommand`, so `read_line` returns `Signal::HostCommand` with the editor suspended, and `enter()` decides. If `unfinished()` (open bracket or quote, a line ending with `:` that `codeop` says can continue, or an indented last line; a blank last line always runs), it inserts a newline plus indentation and `read_line` resumes. Otherwise it trims the buffer and sets `with_immediately_accept(true)`, so the next `read_line` submits it and reedline saves it to history. There is no `Validator`;
+- during Ctrl-R, `Multiple` events don't apply, so Enter falls through to reedline's own `Enter` (take the match);
+- completion: `context()` decides between command, file (`files()`, with escaping, colored from `LS_COLORS` by the `lscolors` crate) and Python-name completion, shown in a `ColumnarMenu`;
+- history: `FileBackedHistory` only writes the file when dropped, so `run` calls `sync_history()` after each command;
+- OSC 7 / 133 / title escapes.
+
+## Things that are easy to break
+
+- **Job control only exists when interactive** (`TERM` in `run.rs` is set by `init_job_control`). Then each pipeline gets its own process group and the terminal via `tcsetpgrp`. The `pre_exec` closure must reset the signals the shell ignores, and only use async-signal-safe libc calls.
+- **Python ignores SIGPIPE and SIGXFSZ.** Children must get them back with default handling (`yes | head` must terminate).
+- **Python's `sys.stdout` is buffered.** `run::flush_python` runs before spawning, so output stays in order when redirected, and after each REPL command, so output without a final newline shows up at once.
+- **Environment writes go through `os.environ`** (`env_set`) so Python's cached copy stays in sync. Reads use `std::env::var_os`. Never call `std::env::set_var`.
+- **f-strings are opaque to the translator:** `$` inside `{}` isn't rewritten.
+- **reedline asks the terminal for the cursor position** (`ESC[6n`). The pty harness in `tests/interactive.rs` answers it; without an answer each prompt waits for a timeout.

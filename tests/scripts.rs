@@ -1,0 +1,412 @@
+//! Runs the real binary on scripts and checks stdout, stderr and the exit code.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+struct Out {
+    out: String,
+    err: String,
+    code: i32,
+}
+
+/// A fresh directory (also used as HOME) for one test.
+fn dir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("scripts")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run_in(d: &PathBuf, args: &[&str], stdin: &str) -> Out {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prsh"))
+        .args(args)
+        .current_dir(d)
+        .env("HOME", d)
+        .env_remove("FOO")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    Out {
+        out: String::from_utf8_lossy(&o.stdout).into_owned(),
+        err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        code: o.status.code().unwrap_or(-1),
+    }
+}
+
+/// Runs `code` with `prsh -c` in a fresh directory.
+fn prsh(name: &str, code: &str) -> Out {
+    let d = dir(name);
+    run_in(&d, &["-c", code], "")
+}
+
+/// Runs `code` and expects success with exactly this stdout.
+#[track_caller]
+fn ok(name: &str, code: &str, expected: &str) {
+    let o = prsh(name, code);
+    assert_eq!(
+        (o.out.as_str(), o.code),
+        (expected, 0),
+        "stderr:\n{}",
+        o.err
+    );
+}
+
+/// Runs `code` and expects this exit code, with `needle` in stderr.
+#[track_caller]
+fn fails(name: &str, code: &str, exit: i32, needle: &str) {
+    let o = prsh(name, code);
+    assert_eq!(o.code, exit, "stdout:\n{}\nstderr:\n{}", o.out, o.err);
+    assert!(
+        o.err.contains(needle),
+        "expected {needle:?} in stderr:\n{}",
+        o.err
+    );
+}
+
+#[test]
+fn plain_python_runs_unchanged() {
+    let code = r#"
+class M:
+    def __matmul__(self, o): return "matmul"
+def deco(f): return lambda: "decorated " + f()
+@deco
+def f(): return "$(not a command)"   # $(neither)
+x = {"a": [1, 2]}
+w = 4
+print(f(), M() @ M(), f"{x['a'][0]:>{w}}|", '${HOME}', """$ls
+@x""", sep="\n")
+"#;
+    ok(
+        "python",
+        code,
+        "decorated $(not a command)\nmatmul\n   1|\n${HOME}\n$ls\n@x\n",
+    );
+}
+
+#[test]
+fn capture_and_statements() {
+    ok(
+        "capture",
+        "x = $(printf 'a\\nb\\n\\n'); print(repr(x), x.splitlines())",
+        "'a\\nb' ['a', 'b']\n",
+    );
+    ok(
+        "statement",
+        "$(echo a); $(echo b)\nif True: $(echo c)\n$echo",
+        "a\nb\nc\n\n",
+    );
+    ok("in_list", "print([$(echo a), $pwd != ''])", "['a', True]\n");
+    ok("order", "print('1'); $(echo 2); print('3')", "1\n2\n3\n");
+    ok("builtin_capture", "print(repr($(cd .)))", "''\n");
+    ok(
+        "method_on_word",
+        "print($pwd.startswith('/'), $(printf 'a\\nb').splitlines())",
+        "True ['a', 'b']\n",
+    );
+}
+
+#[test]
+fn python_values_in_commands() {
+    let code = r#"
+from pathlib import Path
+n, l, t, p = 3, ["a b", "c"], ("d",), Path("e/f")
+$(printf '[%s]' @n @l @t @p @(n * 2) "x@(n)y" @(['only'][0]))
+print()
+cmd = ["printf", "<%s>", "z"]
+$(@cmd)
+"#;
+    ok("values", code, "[3][a b][c][d][e/f][6][x3y][only]\n<z>");
+    fails("none", "x = None\n$(echo @x)", 1, "None can't be used");
+}
+
+#[test]
+fn glued_list_is_an_error() {
+    let o = prsh("glued_list2", "x = [1]\n$(echo \"a@(x)\")");
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("a list must be a whole word"), "{}", o.err);
+}
+
+#[test]
+fn no_word_splitting() {
+    let d = dir("splitting");
+    std::fs::write(d.join("my file"), "content").unwrap();
+    let o = run_in(
+        &d,
+        &[
+            "-c",
+            "f = 'my file'\n$(cat @f)\n$(printf '[%s]' $(echo a b))",
+        ],
+        "",
+    );
+    assert_eq!((o.out.as_str(), o.code), ("content[a b]", 0), "{}", o.err);
+}
+
+#[test]
+fn quoting() {
+    ok(
+        "quoting",
+        r#"n = 1
+$(printf '[%s]' 'lit @n ${HOME} $(x)' "dq @n" a\ b "\$\@\"\\" "\x" ssh@host x$y nix#pkg @n)"#,
+        r#"[lit @n ${HOME} $(x)][dq 1][a b][$@"\][\x][ssh@host][x$y][nix#pkg][1]"#,
+    );
+    ok(
+        "multiline",
+        "$(printf '[%s]'\n   a # comment\n   b)\nprint()\nprint('line', __import__('inspect').currentframe().f_lineno)",
+        "[a][b]\nline 5\n",
+    );
+}
+
+#[test]
+fn environment() {
+    let code = r#"
+print(repr(${FOO}))
+${FOO} = 5
+print(repr(${FOO}), $(sh -c 'echo $FOO'), $(printf %s ${FOO}))
+${FOO} += "x"
+print(${FOO})
+del ${FOO}
+print(${FOO})
+${FOO} = "y"
+${FOO} = None
+print(${FOO}, ${0}, ${1}, ${2}, ${3})
+"#;
+    let d = dir("environment");
+    let o = run_in(&d, &["-c", code, "a", "b"], "");
+    assert_eq!(
+        o.out, "None\n'5' 5 5\n5x\nNone\nNone -c a b None\n",
+        "{}",
+        o.err
+    );
+    fails(
+        "unset_in_command",
+        "$(echo ${NOPE_NOT_SET})",
+        1,
+        "${NOPE_NOT_SET} is not set",
+    );
+    fails("args_read_only", "${1} = 'x'", 1, "read-only");
+}
+
+#[test]
+fn globs_and_tilde() {
+    let d = dir("globs");
+    for f in [
+        "b.txt",
+        "a.txt",
+        ".hidden.txt",
+        "sub/c.txt",
+        "sub/deep/d.txt",
+    ] {
+        std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.join(f), "").unwrap();
+    }
+    let code = r#"
+$(printf '[%s]' *.txt '*.txt' "*.txt" ?.txt [ab].txt **/*.txt)
+print()
+s = "sub"
+$(printf '[%s]' @s/*.txt)
+print()
+print($(printf %s ~) == ${HOME}, $(printf %s ~/x) == ${HOME} + "/x", $(printf %s '~'))
+"#;
+    let o = run_in(&d, &["-c", code], "");
+    assert_eq!(
+        o.out,
+        "[a.txt][b.txt][*.txt][*.txt][a.txt][b.txt][a.txt][b.txt][a.txt][b.txt][sub/c.txt][sub/deep/d.txt]\n[sub/c.txt]\nTrue True ~\n",
+        "{}",
+        o.err
+    );
+    fails("no_match", "$(ls *.nothing)", 1, "no match for *.nothing");
+}
+
+#[test]
+fn pipes_and_redirections() {
+    let code = r#"
+$(printf 'b\na\nc\n' | sort | head -2)
+print($(yes | head -1))
+$(echo one > f)
+$(echo two >> f)
+print(repr($(cat < f)))
+$(sh -c 'echo err >&2' 2> e)
+$(sh -c 'echo err2 >&2' 2>> e)
+print(repr($(cat e)))
+print(repr($(sh -c 'echo out; echo err >&2' 2>&1)))
+print(repr($(sort <<< @("z\ny"))))
+big = "x" * 2_000_000
+print(len($(cat <<< @big)))
+name = "g"
+$(echo via-slot > @name)
+print($(cat g))
+"#;
+    ok(
+        "pipes",
+        code,
+        "a\nb\ny\n'one\\ntwo'\n'err\\nerr2'\n'out\\nerr'\n'y\\nz'\n2000000\nvia-slot\n",
+    );
+}
+
+#[test]
+fn failures_are_exceptions() {
+    let code = r#"
+try:
+    $(grep -q nothing /dev/null)
+except ShellError as e:
+    print(e.code, e.cmd, e.out)
+try:
+    x = $(sh -c 'echo partial; exit 3')
+except ShellError as e:
+    print(e.code, repr(e.out))
+try:
+    $(false | true)
+except ShellError as e:
+    print("pipefail", e.code, e.cmd)
+for cmd in (["nosuchcmd_xyz"], ["./f"], ["sh", "-c", "kill -9 $$"]):
+    try:
+        $(@cmd)
+    except ShellError as e:
+        print(e.code, e)
+$(cd /nonexistent_dir_xyz)
+"#;
+    let d = dir("failures");
+    std::fs::write(d.join("f"), "").unwrap();
+    let o = run_in(&d, &["-c", code], "");
+    let expected = "1 ['grep', '-q', 'nothing', '/dev/null'] None\n\
+                    3 'partial'\n\
+                    pipefail 1 ['false']\n\
+                    127 command not found: nosuchcmd_xyz\n\
+                    126 permission denied: ./f\n\
+                    137 'sh -c kill -9 $$' was killed by signal 9 (Killed)\n";
+    assert_eq!(o.out, expected, "{}", o.err);
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("cd: /nonexistent_dir_xyz"), "{}", o.err);
+}
+
+#[test]
+fn exit_codes() {
+    fails(
+        "uncaught_shell_error",
+        "print('x')\n$(sh -c 'exit 7')",
+        7,
+        "exited with status 7",
+    );
+    fails("python_error", "1/0", 1, "ZeroDivisionError");
+    fails("sys_exit", "import sys; sys.exit(5)", 5, "");
+    fails("exit_message", "exit('bye')", 1, "bye");
+    ok("exit_zero", "print('a'); exit()\nprint('b')", "a\n");
+    fails(
+        "sigint_child",
+        "$(sh -c 'kill -INT $$')",
+        1,
+        "KeyboardInterrupt",
+    );
+}
+
+#[test]
+fn syntax_errors_show_the_users_line() {
+    for (code, msg) in [
+        ("$(ls; pwd)", "; is not supported"),
+        ("$(make && run)", "&& is not supported"),
+        ("$(a || b)", "|| is not supported"),
+        ("$(cat << EOF)", "<< is not supported"),
+        ("$ ls", "expected a command after $"),
+        ("$()", "empty command"),
+        ("x = $(sleep 1 &)", "& is only allowed"),
+        ("$(echo 'open)", "missing ' to close"),
+        ("${}", "expected ${NAME}"),
+        ("x = 1\ny = $(ls) +", "y = $(ls) +"),
+    ] {
+        let o = prsh("syntax", code);
+        assert_eq!(o.code, 1, "{code}");
+        assert!(
+            o.err.contains("SyntaxError") && o.err.contains(msg),
+            "{code}: {}",
+            o.err
+        );
+    }
+}
+
+#[test]
+fn cd_and_jobs() {
+    let d = dir("cd");
+    std::fs::create_dir(d.join("sub")).unwrap();
+    let code = r#"
+import os
+start = os.getcwd()
+$(cd sub)
+print(os.path.basename(os.getcwd()), ${PWD} == os.getcwd(), ${OLDPWD} == start)
+$(cd -)
+print(os.getcwd() == start)
+$cd
+print(os.getcwd() == ${HOME})
+try:
+    $(cd sub | cat)
+except ShellError as e:
+    print(e)
+try:
+    $jobs
+except ShellError as e:
+    print(e)
+$(sleep 0.1 &)
+"#;
+    let o = run_in(&d, &["-c", code], "");
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out.starts_with(
+            "sub True True\nTrue\nTrue\ncd can't be used in a pipeline\njobs: no job control outside the interactive shell\n[1] "
+        ),
+        "{}",
+        o.out
+    );
+}
+
+#[test]
+fn script_files_stdin_and_imports() {
+    let d = dir("files");
+    std::fs::write(d.join("helper.py"), "def hi(): return 'hi from module'\n").unwrap();
+    std::fs::write(
+        d.join("s.prsh"),
+        "#!/usr/bin/env prsh\nimport helper, os\nprint(helper.hi(), __name__, os.path.basename(__file__), ${1})\n$(cd /)\n$false\n",
+    )
+    .unwrap();
+    let o = run_in(&d, &["s.prsh", "arg"], "");
+    assert_eq!(o.out, "hi from module __main__ s.prsh arg\n");
+    assert_eq!(o.code, 1);
+    assert!(
+        o.err.contains("line 5") && o.err.contains("    $false"),
+        "{}",
+        o.err
+    );
+    let o = run_in(&d, &[], "$(echo from stdin)\nprint(${0})");
+    assert_eq!((o.out.as_str(), o.code), ("from stdin\n-\n", 0));
+    let o = run_in(&d, &["-x"], "");
+    assert_eq!(o.code, 2);
+    assert!(o.err.contains("usage"));
+}
+
+#[test]
+fn bytes_that_are_not_utf8_survive() {
+    ok(
+        "bytes",
+        "x = $(printf 'a\\377b')\n$(printf %s @x | od -An -tx1)",
+        " 61 ff 62\n",
+    );
+}
+
+#[test]
+fn nesting() {
+    ok(
+        "nesting",
+        "$(printf '[%s]' @([s.upper() for s in $(printf 'a\\nb').splitlines()]) $(printf '%s' @($(echo deep))))",
+        "[A][B][deep]",
+    );
+}

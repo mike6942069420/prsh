@@ -1,293 +1,189 @@
-mod types;
-mod shell;
+mod repl;
+mod run;
+mod syntax;
 
-use types::*;
-use shell::*;
+use pyo3::exceptions::{PySyntaxError, PySystemExit};
+use pyo3::prelude::*;
+use std::ffi::OsString;
+use std::io::Read;
 
-use termion;
-use termion::input::TermRead;
-use termion::event::Key;
-
-use std::io::{stdin, stdout, Read, Write};
-use termion::color;
-use termion::raw::IntoRawMode;
-
-fn print_prompt(stdout: &mut impl Write, mode: &CommandType) {
-    let current_dir = std::env::current_dir().unwrap_or_default();
-    let mut dir_name = current_dir.file_name().unwrap_or_default();
-    if dir_name.is_empty() {
-        dir_name = current_dir.as_os_str();
-    }
-    let user = std::env::var("USER").unwrap_or_default();
-    write!(stdout, "{}{}[{}:{}] {}{}{}>{} ", 
-            termion::color::Fg(color::Green), termion::style::Bold,
-            user, dir_name.to_string_lossy(), 
-            termion::color::Fg(color::Yellow),
-            mode,
-            termion::color::Fg(color::Green),
-            termion::style::Reset
-        ).unwrap();
-}
-
-// get cursor position
-macro_rules! get_cursor_pos {($stdout:expr) => {
-    {
-        termion::cursor::DetectCursorPos::cursor_pos(&mut $stdout).unwrap()
-    }
-};
-}
-
-macro_rules! push_cursor {($stdout:expr) => {
-    {
-        write!($stdout, "{}", termion::cursor::Save).unwrap();
-    }
-};
-}
-
-macro_rules! pop_cursor {($stdout:expr) => {
-    {
-        write!($stdout, "{}", termion::cursor::Restore).unwrap();
-    }
-};
-}
-
-macro_rules! cursor_left {($stdout:expr, $n:expr) => {
-    {   
-        if $n >0 {
-            write!($stdout, "{}", termion::cursor::Left($n)).unwrap();
-        }
-    }
-};
-}
-
-macro_rules! cursor_right {($stdout:expr, $n:expr) => {
-    {   
-        if $n >0 {
-            write!($stdout, "{}", termion::cursor::Right($n)).unwrap();
-        }
-    }
-};
-}
-
-macro_rules! cursor_goto {($stdout:expr, $x:expr, $y:expr) => {
-    {
-        write!($stdout, "{}", termion::cursor::Goto($x, $y)).unwrap();
-    }
-};
-}
-
+const USAGE: &str = "usage: prsh [file | -c code] [args...]";
 
 fn main() {
-    let python_state = shell::init_python().expect("Failed to initialize Python");
-
-    let stdout = stdout();
-    let mut stdout = stdout.lock().into_raw_mode().unwrap();
-    let stdin = stdin();
-    let stdin = stdin.lock();
-
-    // default mode is shell
-    let mut mode = CommandType::Shell;
-
-    // print initial prompt and get cursor position
-    print_prompt(&mut stdout, &mode);
-    stdout.flush().unwrap();
-    let (mut prompt_x, mut prompt_y) = get_cursor_pos!(stdout);
-
-    // main input loop
-    let mut keys = stdin.keys();
-    let mut buffer = String::new();
-    let mut buffer_tmp = String::new();
-    let mut buffer_pos = 0;
-    let mut history: Vec<String> = Vec::new();
-    let mut history_index: Option<usize> = None;
-    loop {
-        // get cursor position
-
-        let key = keys.next().unwrap().unwrap();
-        match key {
-
-            // exit on Ctrl-D
-            Key::Ctrl('d') => break,
-
-            // change mode on Ctrl-T
-            Key::Ctrl('t') => {
-                // toggle mode
-                mode = match mode {
-                    CommandType::Shell => CommandType::Python,
-                    CommandType::Python => CommandType::Shell,
-                };
-
-                // change indicator
-                push_cursor!(stdout);
-                cursor_goto!(stdout, prompt_x-3, prompt_y);
-                write!(stdout, "{}{}", termion::color::Fg(color::Yellow), termion::style::Bold).unwrap();
-                write!(stdout, "{}", mode).unwrap();
-                write!(stdout, "{}", termion::style::Reset).unwrap();
-                pop_cursor!(stdout);
+    let args: Vec<OsString> = std::env::args_os().collect();
+    init_python();
+    let code = match args.get(1).and_then(|a| a.to_str()) {
+        None if unsafe { libc::isatty(0) } == 1 => repl::run(),
+        None => {
+            let mut src = String::new();
+            match std::io::stdin().read_to_string(&mut src) {
+                Ok(_) => run_script(&src, "<stdin>", vec!["-".into()], ""),
+                Err(e) => fail(&format!("prsh: stdin: {e}")),
             }
-
-            // move to beginning of line
-            Key::Ctrl('a') => {
-                cursor_left!(stdout, buffer_pos as u16);
-                buffer_pos = 0;  
-            }
-
-            // move to end of line
-            Key::Ctrl('e') => {
-                let to_move = buffer.len() - buffer_pos;
-                cursor_right!(stdout, to_move as u16);
-                buffer_pos = buffer.len();
-            }
-
-            // enter key -> execute buffer
-            Key::Char('\n') => {
-                // save to history
-                if !buffer.trim().is_empty() {
-                    history.push(buffer.clone());
-                    history_index = None;
-                }
-
-                write!(stdout, "\r\n").unwrap();
-
-                stdout.suspend_raw_mode().unwrap();
-                exec_buffer(&mut stdout, &buffer, &mode, &python_state);
-                stdout.activate_raw_mode().unwrap();
-
-                print_prompt(&mut stdout, &mode);
-                buffer.clear();
-                buffer_pos = 0;
-                (prompt_x, prompt_y) = get_cursor_pos!(stdout);
-            }
-
-            // regular character input
-            Key::Char(c) => {
-                buffer.insert(buffer_pos, c);
-                buffer_pos += 1;
-
-                push_cursor!(stdout);
-                for ch in buffer.chars().skip(buffer_pos - 1) {
-                    write!(stdout, "{}", ch).unwrap();
-                }
-                pop_cursor!(stdout);
-
-                cursor_right!(stdout, 1);
-            }
-            
-            // backspace key
-            Key::Backspace => {
-                if buffer_pos > 0 {
-                    buffer.remove(buffer_pos - 1);
-                    buffer_pos -= 1;
-                    
-                    cursor_left!(stdout, 1);
-
-                    push_cursor!(stdout);
-                    for ch in buffer.chars().skip(buffer_pos) {
-                        write!(stdout, "{}", ch).unwrap();
-                    }
-                    write!(stdout, " ").unwrap(); // clear last char
-                    pop_cursor!(stdout);
-                }
-            }
-
-            // delete key
-            Key::Delete => {
-                if buffer_pos < buffer.len() {
-                    buffer.remove(buffer_pos);
-                    
-                    push_cursor!(stdout);
-                    for ch in buffer.chars().skip(buffer_pos) {
-                        write!(stdout, "{}", ch).unwrap();
-                    }
-                    write!(stdout, " ").unwrap(); // clear last char
-                    pop_cursor!(stdout);
-                }
-            }
-
-            // left arrow key
-            Key::Left => {
-                if buffer_pos > 0 {
-                    buffer_pos -= 1;
-                    cursor_left!(stdout, 1);
-                }
-
-            }
-            
-            // right arrow key
-            Key::Right => {
-                if buffer_pos < buffer.len() {
-                    buffer_pos += 1;
-                    cursor_right!(stdout, 1);
-                }
-            }
-
-            // up arrow key -> previous history
-            Key::Up => {
-                if history.is_empty() {
-                    continue;
-                }
-
-                if let Some(idx) = history_index {
-                    if idx > 0 {
-                        history_index = Some(idx - 1);
-                    }
-                } else {
-                    history_index = Some(history.len() - 1);
-                    buffer_tmp   = buffer.clone();
-                }
-
-                if let Some(idx) = history_index {
-                    // clear current line
-                    cursor_left!(stdout, buffer_pos as u16);
-                    write!(stdout, "{}", termion::clear::UntilNewline).unwrap();
-
-                    // set buffer to history entry
-                    buffer = history[idx].clone();
-                    buffer_pos = buffer.len();
-
-                    // print new buffer
-                    write!(stdout, "{}", buffer).unwrap();
-                }
-            }
-
-            // down arrow key -> next history
-            Key::Down => {
-                if history.is_empty() {
-                    continue;
-                }
-
-                if let Some(idx) = history_index {
-                    if idx + 1 < history.len() {
-                        history_index = Some(idx + 1);
-                    } else {
-                        history_index = None;
-                    }
-                } else {
-                    continue;
-                }
-
-                // clear current line
-                cursor_left!(stdout, buffer_pos as u16);
-                write!(stdout, "{}", termion::clear::UntilNewline).unwrap();
-
-                // set buffer to history entry or tmp
-                if let Some(idx) = history_index {
-                    buffer = history[idx].clone();
-                } else {
-                    buffer = buffer_tmp.clone();
-                }
-                buffer_pos = buffer.len();
-
-                // print new buffer
-                write!(stdout, "{}", buffer).unwrap();
-            }
-
-
-            _ => {}
         }
+        Some("-c") => match args.get(2).and_then(|c| c.to_str()) {
+            Some(src) => run_script(
+                src,
+                "<string>",
+                [OsString::from("-c")]
+                    .into_iter()
+                    .chain(args[3..].iter().cloned())
+                    .collect(),
+                "",
+            ),
+            None => fail(USAGE),
+        },
+        Some(a) if a.starts_with('-') => fail(USAGE),
+        _ => {
+            let path = &args[1];
+            match std::fs::read_to_string(path) {
+                Ok(src) => {
+                    // Absolute, like Python: tracebacks still find the file after a `cd`.
+                    let abs = std::path::absolute(path).unwrap_or_else(|_| path.into());
+                    let dir = abs
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    run_script(&src, &abs.to_string_lossy(), args[1..].to_vec(), &dir)
+                }
+                Err(e) => fail(&format!("prsh: {}: {e}", path.to_string_lossy())),
+            }
+        }
+    };
+    exit(code);
+}
 
-        stdout.flush().unwrap();
+fn fail(msg: &str) -> i32 {
+    eprintln!("{msg}");
+    2
+}
+
+/// Starts Python with its signal handlers (Ctrl-C raises KeyboardInterrupt) and adds prsh's
+/// names to its builtins, so they work in every module without an import.
+fn init_python() {
+    unsafe {
+        pyo3::ffi::Py_InitializeEx(1);
+        pyo3::ffi::PyEval_SaveThread();
     }
+    Python::attach(|py| -> PyResult<()> {
+        let b = py.import("builtins")?;
+        b.setattr("ShellError", py.get_type::<run::ShellError>())?;
+        b.setattr("__prsh_sh__", wrap_pyfunction!(run::sh, py)?)?;
+        b.setattr("__prsh_env__", Py::new(py, run::Env)?)?;
+        Ok(())
+    })
+    .expect("prsh: cannot set up Python");
+}
 
+/// Sets `${0}`, `${1}`... and `sys.argv`, and where imports are looked up first.
+pub fn set_argv(py: Python, argv: Vec<OsString>, path0: &str) -> PyResult<()> {
+    let sys = py.import("sys")?;
+    sys.setattr("argv", argv.clone())?;
+    sys.getattr("path")?.call_method1("insert", (0, path0))?;
+    let _ = run::ARGV.set(argv);
+    Ok(())
+}
 
+/// Translates and runs prsh code in `__main__`. `single` is the REPL mode, where expression
+/// values are printed.
+pub fn exec(py: Python, src: &str, filename: &str, single: bool) -> PyResult<()> {
+    let code = syntax::translate(src).map_err(|e| {
+        let (line, col) = syntax::line_col(src, e.pos);
+        let text = src.lines().nth(line - 1).unwrap_or("").to_string();
+        PySyntaxError::new_err((e.msg, (filename.to_string(), line, col, text)))
+    })?;
+    let b = py.import("builtins")?;
+    let compiled = if single {
+        b.call_method1("compile", (&code, filename, "single"))
+            .or_else(|_| b.call_method1("compile", (&code, filename, "exec")))
+    } else {
+        b.call_method1("compile", (&code, filename, "exec"))
+    };
+    let compiled = compiled.inspect_err(|e| show_original_line(py, e, src))?;
+    let globals = py.import("__main__")?.dict();
+    b.call_method1("exec", (compiled, globals))?;
+    Ok(())
+}
+
+/// A syntax error found by Python points into the translated code: show the user's line instead.
+fn show_original_line(py: Python, e: &PyErr, src: &str) {
+    if !e.is_instance_of::<PySyntaxError>(py) {
+        return;
+    }
+    let v = e.value(py);
+    if let Some(line) = v
+        .getattr("lineno")
+        .ok()
+        .and_then(|l| l.extract::<usize>().ok())
+    {
+        let original = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
+        let shown = v
+            .getattr("text")
+            .ok()
+            .and_then(|t| t.extract::<String>().ok())
+            .unwrap_or_default();
+        if shown.trim_end() != original {
+            let _ = v.setattr("text", original);
+            let _ = v.setattr("offset", py.None());
+            let _ = v.setattr("end_offset", py.None());
+        }
+    }
+}
+
+pub enum Outcome {
+    /// `exit()` / `sys.exit()` was called.
+    Exit(i32),
+    /// An exception was printed; the value is the exit code a script would use.
+    Error(i32),
+}
+
+/// Prints an exception like Python does and tells what it means for the exit code.
+pub fn report(py: Python, err: PyErr) -> Outcome {
+    let v = err.value(py);
+    if err.is_instance_of::<PySystemExit>(py) {
+        let code = v.getattr("code").ok();
+        return Outcome::Exit(match code {
+            Some(c) if c.is_none() => 0,
+            Some(c) => c.extract::<i32>().unwrap_or_else(|_| {
+                eprintln!("{c}");
+                1
+            }),
+            None => 0,
+        });
+    }
+    let code = if err.is_instance_of::<run::ShellError>(py) {
+        v.getattr("code").and_then(|c| c.extract()).unwrap_or(1)
+    } else {
+        1
+    };
+    err.display(py);
+    Outcome::Error(code)
+}
+
+fn run_script(src: &str, filename: &str, argv: Vec<OsString>, path0: &str) -> i32 {
+    Python::attach(|py| {
+        let result = set_argv(py, argv, path0).and_then(|_| {
+            if filename != "<string>" && filename != "<stdin>" {
+                py.import("__main__")?.setattr("__file__", filename)?;
+            }
+            exec(py, src, filename, false)
+        });
+        match result {
+            Ok(()) => 0,
+            Err(e) => match report(py, e) {
+                Outcome::Exit(c) | Outcome::Error(c) => c,
+            },
+        }
+    })
+}
+
+/// Runs Python's exit handlers and flushes its output before leaving.
+fn exit(code: i32) -> ! {
+    Python::attach(|py| {
+        if let Ok(atexit) = py.import("atexit") {
+            let _ = atexit.call_method0("_run_exitfuncs");
+        }
+        run::flush_python(py);
+    });
+    std::process::exit(code)
 }

@@ -26,7 +26,7 @@
 
           # test
           #apacheHttpd
-          python314
+          python315
 
 
         ];

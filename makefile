@@ -1,7 +1,7 @@
 all: build
 	
 build:
-	RUSTFLAGS="-C target-cpu=znver2" cargo build --release
+	RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 release_run: build
 	./target/release/prsh

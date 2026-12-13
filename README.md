@@ -1,67 +1,109 @@
 # prsh
 
-A Python language based shell written in Rust.
-This is essentially a Rust wrapper around the Python interpreter to provide shell-like capabilities by combining shell commands and Python code.
+A shell where the language is Python. Shell commands are written with `$`, everything else is
+plain Python, and any valid Python program runs unchanged.
+
+```python
+files = $(ls *.rs)                      # capture a command's output as a str
+for f in files.splitlines():
+    $(rustfmt @f)                       # run a command, using a Python variable
+if "main.rs" in files:
+    $(cargo build --release)
+$htop                                   # a command without arguments
+${EDITOR} = "vim"                       # environment variables
+```
 
 ## Motivation
-This project stems from personal frustration with existing interactive shells:
-- **Bash**: Quick, minimal and pretty much the reference shell which are features I like but the syntax feels horrible and I am too lazy to learn it properly.
-- **Xonsh**: Python based shell which uses an actual proper programming language, however it is slow as an interactive shell and does a bit too much for my liking, here too I am too lazy to learn it properly.
-- **Everything else**: never tried them, don't care to, I want an actual programming language for the shell.
+- **Bash** is quick and minimal, but its syntax is painful.
+- **Xonsh** uses a real language, but it is slow and does too much.
 
-So the idea is to have something simple and minimal like Bash but with Python as the main language for handling logic and flow control.
+prsh keeps bash's speed and minimalism, with Python for all the logic. The parsing, process
+launching and line editing are written in Rust. Python only runs your own code.
 
-## Features
-The shell has two modes of operation:
-1. **Shell mode**: In this mode the shell behaves like a traditional shell, commands are treated as programs to be executed, pipes and redirections are supported.
-2. **Python mode**: In this mode the shell behaves like a Python interpreter, commands are treated as Python code to be executed.
+## The rules
 
-The operation mode is determined by the enveloping of the command:
-- Commands enveloped in $(`multiple commands`) or $`single_command` are treated as shell commands.
-- Commands enveloped in @(`multiple commands`) or @`single_command` are treated as Python code.
+| Syntax | Meaning |
+|---|---|
+| `$word` | run a command that has no arguments (no space after `$`). The word ends at a space, at one of `()[]{},:;'"#\|&<>`, or before a method call: `$ls.splitlines()` |
+| `$(...)` | run a command or pipeline |
+| `${NAME}` | an environment variable: read it, set it with `${NAME} = value`, delete it with `${NAME} = None` |
+| `${0}`, `${1}`... | the script's name and arguments |
+| `@name`, `@(expr)` | inside a command: insert a Python value |
 
-In the shell's interactive mode, you can omit the enveloping by pressing `Ctrl-t` to toggle between shell and Python modes as is denoted by the prompt (either `@>` for Python mode or `$>` for shell mode).
+1. **Output.** If a `$` command is a statement on its own, it writes directly to the terminal, so
+   `$htop` and `$(vim f)` work. If its value is used, its stdout is returned as a `str`, without
+   the trailing newlines: `x = $(ls)`. Stderr always goes to the terminal. Use `.splitlines()` to
+   get lines.
+2. **Failure is an exception.** A command that exits with a non-zero status raises `ShellError`,
+   which has `.code`, `.cmd` and `.out` (the captured output, if any). A script stops at the first
+   failure, and an interactive line stops where it failed. To allow a failure, catch it:
+   `try: $(grep -q x f)` / `except ShellError: ...`. Pipelines fail if any command fails. The
+   exception is a command killed because the next one stopped reading, as in `yes | head`.
+3. **No word splitting.** An inserted value is always exactly one argument, even if it contains
+   spaces. The only exception is a list or tuple, which gives one argument per element:
+   `$(rm @files)`. `None` is an error. Other values are converted with `str()`.
+4. **Python decides when.** Each `$...` is rewritten into a function call, and Python runs it when
+   it reaches it, with the current values of `@...`: `for i in range(3): $(echo @i)`.
 
-### Mixing shell commands and Python code
-The syntax allows for mixing shell commands and Python code seamlessly, for example:
-```python
-@(my_var = $("ls -l | grep .rs"))  # assign all .rs files to a Python variable
-@my_var                             # print the variable    
-@(for file in my_var: print(file))  # iterate over the files
-$(echo @my_var)                     # use the Python variable in a shell block
-```
-The initial `@` or `$` can be omitted in interactive mode by toggling the mode with `Ctrl-t`.
+## Inside `$(...)`
+- **Words** are separated by spaces. Newlines count as spaces, so a long command can span lines.
+- **`'...'`** is fully literal. **`"..."`** is literal except for `${NAME}`, `$(...)`, `@name` and
+  `@(...)`. **`\`** escapes the next character.
+- **`$`, `@`, `~` and `#`** are special only at the start of a word, so `ssh me@host`,
+  `nix build .#pkg` and `a$b` stay literal. Inside `"..."`, `$` and `@` work anywhere. A word
+  that starts with a literal `@` needs quotes: `curl -d '@data.json'`.
+- **Expansions:** `$word` and `$(...)` inside a command insert that command's output as one
+  argument. `~` is the home directory.
+- **Globs:** `*`, `?`, `[abc]`, `**`. `*` doesn't match dotfiles. A pattern that matches nothing
+  is an error.
+- **Pipes and redirections:** `|`, `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`, and `<<< @text` (a
+  Python string as stdin).
+- **Background:** a trailing `&` runs the command in the background. It's only allowed on a
+  command that is a statement on its own.
+- **Not supported on purpose:** `;`, `&&` and `||` (use separate `$()` lines, which already stop
+  at a failure, and `try`), heredocs, brace expansion, `FOO=1 cmd` (use `$(env FOO=1 cmd)`).
 
-### Running scripts
-You can also run scripts written in this mixed syntax by passing the script file as an argument to the shell:
+## Builtins
+- **`cd`:** `cd` alone goes home, `cd -` goes to the previous directory. It updates `PWD` and
+  `OLDPWD`.
+- **Job control** (interactive only): Ctrl-Z suspends the running command, `$jobs` lists the
+  jobs, `$fg` / `$(fg 2)` resumes one in the foreground, and `$bg` resumes one in the background.
+- **Exit** with `exit()` or Ctrl-D. Ctrl-C stops the running command or Python code.
+
+## Usage
 ```bash
-prsh my_script.prsh
+prsh                      # interactive shell
+prsh script.prsh a b      # run a script; works with a #!/usr/bin/env prsh shebang
+prsh -c 'code' a b        # run code given on the command line
 ```
-In the script file, you can use the same syntax for mixing shell commands and Python code as described above. To toggle default modes in a script file, the command `#mode shell` or `#mode python` can be used. For example:
-```python
-#mode shell
-echo "This is shell mode"
-@files = ls *.rs
-#mode python
-for file in files:
-    print(file)
+- **`~/.prshrc`** is run by interactive shells only, in the prompt's namespace. Put your imports
+  and helper functions there.
+- **History** is saved to `~/.prsh_history` after each command, one entry per line (newlines
+  inside a block are written `<\n>`).
+- **Enter** runs what you typed, wherever the cursor is, as soon as it's complete, even a
+  one-line block like `for f in $ls.splitlines(): print(f)`. It adds a line instead (indented
+  automatically) when the input isn't finished: an open bracket or quote, a line ending with `:`,
+  or an indented line inside a block. An empty line runs the block, typed or recalled from
+  history. Pasted text is inserted as it is, and runs on Enter.
+- **Tab** completes commands, files (dotfiles included) and Python names. With several choices it shows them, files
+  colored like `ls` does (from `LS_COLORS`); Tab and Shift-Tab move through them, Enter takes one.
+- **Ctrl-R** searches the history for the text you type. Ctrl-R again goes to older matches,
+  Enter puts the match on the line (Enter again runs it, unlike bash), Ctrl-G or Esc cancels.
+- **The usual emacs-style keys work:** Ctrl-A/E, Home/End, Ctrl-Left/Right or Alt-B/F,
+  Ctrl-W/U/K/Y, Alt-Backspace, Up/Down, Ctrl-L, and Ctrl-Z to undo.
+- **Terminal integration:** prsh reports the current directory (OSC 7) and marks each prompt
+  (OSC 133), which terminals like foot use to open new windows in the same directory and to jump
+  between prompts.
+- **Don't set `SHELL` to prsh, and don't make it your login shell yet.** Programs such as vim,
+  fzf and sshd run `$SHELL -c` with bash syntax. To use prsh in foot, set `shell=prsh` in
+  `foot.ini`.
+
+## Building
+The Nix flake provides the toolchain and Python (`nix develop`).
+```bash
+cargo build --release
+cargo test        # unit tests, scripts (tests/scripts.rs) and real terminal sessions (tests/interactive.rs)
 ```
-### Other syntax features
-- Comments can be added using `#` for single line comments and `'''` or `"""` for multi-line comments, similar to Python.
-- Standard Python syntax is supported in Python mode and pretty much any python code can be executed as the full python interpreter is available.
-- Shell commands support standard piping `|` and redirections `>`, `<`, `>>` .
-- All standard shell features (TO-SPECIFY) are supported.
 
-## Implementation
-The shell is fully written in Rust and uses the [pyo3](https://pyo3.rs/) crate to interface with the Python interpreter of the system.
-The command line interaction is handled by the [rustyline](https://crates.io/crates/rustyline) crate which provides a readline-like experience and also by [termion](https://crates.io/crates/termion) for additional terminal capabilities.
-
-### TODO
-- [ ] Rewrite the cli experience
-- [ ] Implement parsing of the mixed syntax
-- [ ] Implement execution of shell commands and Python code
-- [ ] Add script file support
-- [ ] ...
-  
 ## License
-Good old GPLv3, all crates used (pyo3, rustyline, termion) are compatible with this license. See their source repositories for more information.
+GPLv3. The crates used (pyo3, reedline, lscolors, glob, libc and their dependencies) are compatible with it.

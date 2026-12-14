@@ -2,6 +2,13 @@
 name = "prsh"
 version = "0.2.0"
 edition = "2024"
+description = "A shell whose language is Python"
+license = "GPL-3.0-only"
+repository = "https://github.com/mike6942069420/pyrs"
+readme = "README.md"
+keywords = ["shell", "python"]
+categories = ["command-line-utilities"]
+include = ["/src/", "/tests/", "/README.md", "/LICENSE", "/Cargo.lock"]
 
 [dependencies]
 pyo3 = "0.30"

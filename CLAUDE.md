@@ -15,6 +15,8 @@ The owner's design priorities, in order:
 
 When there is a choice, prefer removing a feature or rule over adding one, and say so when proposing something.
 
+`CHANGELOG.md` lists the changes users notice, newest first, one line each, **Breaking** first. Add a line under `## Unreleased` (create it at the top if missing) with every such change; a version bump renames that heading to `## X.Y.Z (date)`. Bump the patch version for fixes, the minor version for features and breaking changes (while below 1.0).
+
 ## Commands
 
 - `nix develop`: dev shell with rustup and `python3`, nixpkgs' default Python (its packages are in the binary cache; other versions' build from source). pyo3 links against that Python.

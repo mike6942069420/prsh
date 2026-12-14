@@ -9,7 +9,7 @@ repository = "https://github.com/mike6942069420/prsh"
 readme = "README.md"
 keywords = ["shell", "python"]
 categories = ["command-line-utilities"]
-include = ["/src/", "/tests/", "/README.md", "/LICENSE", "/Cargo.lock"]
+include = ["/src/", "/tests/", "/README.md", "/CHANGELOG.md", "/LICENSE", "/Cargo.lock"]
 
 [dependencies]
 pyo3 = "0.30"

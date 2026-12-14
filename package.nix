@@ -8,9 +8,10 @@
   runCommand,
 }:
 let
+  version = (lib.importTOML ./Cargo.toml).package.version;
   unwrapped = rustPlatform.buildRustPackage {
     pname = "prsh";
-    version = (lib.importTOML ./Cargo.toml).package.version;
+    inherit version;
     src = ./.;
     cargoLock.lockFile = ./Cargo.lock;
     # pyo3 asks this Python how to link to it; the binary then uses its libpython.
@@ -18,6 +19,8 @@ let
     buildInputs = [ python3 ];
     meta = {
       description = "Shell whose language is Python";
+      homepage = "https://github.com/mike6942069420/prsh";
+      changelog = "https://github.com/mike6942069420/prsh/blob/v${version}/CHANGELOG.md";
       license = lib.licenses.gpl3Only;
       mainProgram = "prsh";
     };

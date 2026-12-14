@@ -5,40 +5,47 @@ mod syntax;
 use pyo3::exceptions::{PyKeyboardInterrupt, PySyntaxError, PySystemExit};
 use pyo3::prelude::*;
 use std::ffi::OsString;
-use std::io::Read;
 
-const USAGE: &str = "usage: prsh [file | -c code] [args...]
-       prsh --check file...      check without running
-       prsh --translate file...  print the Python it becomes";
+const USAGE: &str =
+    "usage: prsh                       interactive shell; without a terminal, runs stdin
+       prsh FILE [ARG...]         run a script: ${0} is FILE, ${1}... the ARGs
+       prsh - [ARG...]            run the script on stdin
+       prsh -c CODE [ARG...]      run CODE
+       prsh --check FILE...       check scripts without running them
+       prsh --translate FILE...   print the Python they become
+       prsh --help | --version";
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
+    let arg = |i: usize| args.get(i).map(|a| a.to_string_lossy());
+    // `${0}` and the script's arguments, after the options.
+    let argv = |name: &str, from: usize| {
+        let rest = args.iter().skip(from).cloned();
+        std::iter::once(OsString::from(name)).chain(rest).collect()
+    };
+    match arg(1).as_deref() {
+        Some("-h" | "--help") => return println!("{USAGE}"),
+        Some("-V" | "--version") => return println!("prsh {}", env!("CARGO_PKG_VERSION")),
+        _ => {}
+    }
     init_python();
-    let code = match args.get(1).and_then(|a| a.to_str()) {
-        None if unsafe { libc::isatty(0) } == 1 => repl::run(),
-        None => {
-            let mut src = String::new();
-            match std::io::stdin().read_to_string(&mut src) {
-                Ok(_) => run_script(&src, "<stdin>", vec!["-".into()], ""),
-                Err(e) => fail(&format!("prsh: stdin: {e}")),
-            }
-        }
+    let code = match arg(1).as_deref() {
+        // Interactive only when it can also draw on the terminal: `x = $prsh` reads a script.
+        None if unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 } => repl::run(),
+        None | Some("-") => match Python::attach(|py| read_stdin(py).map_err(|e| report(py, e))) {
+            Ok(src) => run_script(&src, "<stdin>", argv("-", 2), ""),
+            Err(Outcome::Interrupted) => exit(None),
+            Err(Outcome::Exit(c) | Outcome::Error(c)) => c,
+        },
         Some("-c") => match args.get(2).and_then(|c| c.to_str()) {
-            Some(src) => run_script(
-                src,
-                "<string>",
-                [OsString::from("-c")]
-                    .into_iter()
-                    .chain(args[3..].iter().cloned())
-                    .collect(),
-                "",
-            ),
-            None => fail(USAGE),
+            Some(src) => run_script(src, "<string>", argv("-c", 3), ""),
+            None => usage_error("-c needs CODE"),
         },
         Some(flag @ ("--check" | "--translate")) if args.len() > 2 => {
             check(flag == "--translate", &args[2..])
         }
-        Some(a) if a.starts_with('-') => fail(USAGE),
+        Some(flag @ ("--check" | "--translate")) => usage_error(&format!("{flag} needs FILEs")),
+        Some(a) if a.starts_with('-') => usage_error(&format!("unknown option {a}")),
         _ => {
             let path = &args[1];
             match std::fs::read_to_string(path) {
@@ -56,6 +63,19 @@ fn main() {
         }
     };
     exit(Some(code));
+}
+
+fn usage_error(msg: &str) -> i32 {
+    fail(&format!("prsh: {msg}\n{USAGE}"))
+}
+
+/// The script on stdin. Python reads it, so Ctrl-C stops the reading: Rust's `read_to_string`
+/// would retry after the signal.
+fn read_stdin(py: Python) -> PyResult<String> {
+    py.import("sys")?
+        .getattr("stdin")?
+        .call_method0("read")?
+        .extract()
 }
 
 fn fail(msg: &str) -> i32 {

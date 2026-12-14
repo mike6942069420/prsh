@@ -90,13 +90,13 @@ def deco(f): return lambda: "decorated " + f()
 def f(): return "$(not a command)"   # $(neither)
 x = {"a": [1, 2]}
 w = 4
-print(f(), M() @ M(), f"{x['a'][0]:>{w}}|", '${HOME}', """$ls
+print(f(), M() @ M(), f"{x['a'][0]:>{w}}|", f"$w{w}", '${HOME}', """$ls
 @x""", sep="\n")
 "#;
     ok(
         "python",
         code,
-        "decorated $(not a command)\nmatmul\n   1|\n${HOME}\n$ls\n@x\n",
+        "decorated $(not a command)\nmatmul\n   1|\n$w4\n${HOME}\n$ls\n@x\n",
     );
 }
 
@@ -113,6 +113,12 @@ fn capture_and_statements() {
         "a\nb\nc\n\n",
     );
     ok("in_list", "print([$(echo a), $pwd != ''])", "['a', True]\n");
+    // A lambda's body is a value, not a statement: its output is returned.
+    ok(
+        "lambda",
+        "f = lambda: $(echo hi)\nprint(repr(f()))",
+        "'hi'\n",
+    );
     ok("order", "print('1'); $(echo 2); print('3')", "1\n2\n3\n");
     ok("builtin_capture", "print(repr($(cd .)))", "''\n");
     ok(
@@ -131,8 +137,15 @@ $(printf '[%s]' @n @l @t @p @(n * 2) "x@(n)y" @(['only'][0]))
 print()
 cmd = ["printf", "<%s>", "z"]
 $(@cmd)
+none, star = [], "*"
+$(printf '[%s]' a @none @star)
 "#;
-    ok("values", code, "[3][a b][c][d][e/f][6][x3y][only]\n<z>");
+    // An empty list gives no argument; a value is never a glob.
+    ok(
+        "values",
+        code,
+        "[3][a b][c][d][e/f][6][x3y][only]\n<z>[a][*]",
+    );
     fails("none", "x = None\n$(echo @x)", 1, "None can't be used");
 }
 
@@ -166,6 +179,7 @@ fn quoting() {
 $(printf '[%s]' 'lit @n ${HOME} $(x)' "dq @n" a\ b "\$\@\"\\" "\x" ssh@host x$y nix#pkg @n)"#,
         r#"[lit @n ${HOME} $(x)][dq 1][a b][$@"\][\x][ssh@host][x$y][nix#pkg][1]"#,
     );
+    ok("continuation", "$(printf '[%s]' a\\\n  b)", "[a][b]");
     ok(
         "multiline",
         "$(printf '[%s]'\n   a # comment\n   b)\nprint()\nprint('line', __import__('inspect').currentframe().f_lineno)",
@@ -253,11 +267,14 @@ print(len($(cat <<< @big)))
 name = "g"
 $(echo via-slot > @name)
 print($(cat g))
+$(sh -c 'echo o; echo e >&2' 2>&1 > "a file")
+print(repr($(cat "a file")))
+print($(od -An -tx1 <<< @(b"\xff")).split())
 "#;
     ok(
         "pipes",
         code,
-        "a\nb\ny\n'one\\ntwo'\n'err\\nerr2'\n'out\\nerr'\n'y\\nz'\n2000000\nvia-slot\n",
+        "a\nb\ny\n'one\\ntwo'\n'err\\nerr2'\n'out\\nerr'\n'y\\nz'\n2000000\nvia-slot\n'o\\ne'\n['ff', '0a']\n",
     );
 }
 
@@ -344,6 +361,25 @@ fn exit_codes() {
         "exited with status 7",
     );
     fails("python_error", "1/0", 1, "ZeroDivisionError");
+    // The README's way to allow a failure.
+    ok(
+        "suppress",
+        "from contextlib import suppress\nwith suppress(ShellError): $false\nprint('on')",
+        "on\n",
+    );
+    fails(
+        "cd_missing",
+        "$(cd /nope_xyz)",
+        1,
+        "cd: /nope_xyz: No such file",
+    );
+    fails(
+        "input_missing",
+        "$(cat < nofile)",
+        1,
+        "cat: nofile: No such file",
+    );
+    ok("unicode", "print($(echo héllo wörld))", "héllo wörld\n");
     fails("sys_exit", "import sys; sys.exit(5)", 5, "");
     fails("exit_message", "exit('bye')", 1, "bye");
     ok("exit_zero", "print('a'); exit()\nprint('b')", "a\n");
@@ -451,9 +487,32 @@ fn script_files_stdin_and_imports() {
     );
     let o = run_in(&d, &[], "$(echo from stdin)\nprint(${0})");
     assert_eq!((o.out.as_str(), o.code), ("from stdin\n-\n", 0));
-    let o = run_in(&d, &["-x"], "");
-    assert_eq!(o.code, 2);
-    assert!(o.err.contains("usage"));
+    let o = run_in(
+        &d,
+        &["-c", "print(repr($(cat)))"],
+        "commands read the script's stdin",
+    );
+    assert_eq!(o.out, "\"commands read the script's stdin\"\n");
+    let o = run_in(&d, &["-", "a", "b"], "print(${0}, ${1}, ${2})");
+    assert_eq!((o.out.as_str(), o.code), ("- a b\n", 0));
+    // Help is an answer (stdout, 0); a wrong command line is an error that says what's wrong.
+    let o = run_in(&d, &["--help"], "");
+    assert!(
+        o.out.starts_with("usage: prsh ") && o.code == 0,
+        "{}",
+        o.out
+    );
+    let o = run_in(&d, &["--version"], "");
+    assert_eq!(o.out, format!("prsh {}\n", env!("CARGO_PKG_VERSION")));
+    for (args, msg) in [
+        (&["-x"][..], "prsh: unknown option -x\nusage: "),
+        (&["-c"], "prsh: -c needs CODE\nusage: "),
+        (&["--check"], "prsh: --check needs FILEs\nusage: "),
+        (&["missing.prsh"], "prsh: missing.prsh: No such file"),
+    ] {
+        let o = run_in(&d, args, "");
+        assert!(o.code == 2 && o.err.starts_with(msg), "{args:?}: {}", o.err);
+    }
 }
 
 #[test]

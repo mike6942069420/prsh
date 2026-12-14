@@ -52,11 +52,13 @@ Version 0.2.
 1. **Output.** If a `$` command is a statement on its own, it writes directly to the terminal, so
    `$htop` and `$(vim f)` work. If its value is used, its stdout is returned as a `str`, without
    the trailing newlines: `x = $(ls)`. Stderr always goes to the terminal. Use `.splitlines()` to
-   get lines.
+   get lines. The value comes when the command ends: to read the lines of one that keeps running
+   (`swaymsg -t subscribe`), use Python's `subprocess.Popen`.
 2. **Failure is an exception.** A command that exits with a non-zero status raises `ShellError`,
    which has `.code`, `.cmd` and `.out` (the captured output, if any). A script stops at the first
-   failure, and an interactive line stops where it failed. To allow a failure, catch it:
-   `try: $(grep -q x f)` / `except ShellError: ...`. Pipelines fail if any command fails. A
+   failure, and an interactive line stops where it failed. To allow a failure:
+   `with suppress(ShellError): $(rm stale.lock)` (`from contextlib import suppress`), or
+   `try:` / `except ShellError as e:` to use `e.code`. Pipelines fail if any command fails. A
    command killed because its reader stopped reading isn't a failure: `yes | head`, or
    `prsh s.prsh | head`.
    Tracebacks show the lines you wrote, without Python's `^^^` column markers.
@@ -79,7 +81,7 @@ Version 0.2.
 - **Globs:** `*`, `?`, `[abc]`, `**`. `*` doesn't match dotfiles. A pattern that matches nothing
   is an error.
 - **Pipes and redirections:** `|`, `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`, and `<<< @text` (a
-  Python string as stdin).
+  Python string as stdin). `2>&1` sends stderr wherever stdout goes, whatever the order.
 - **Background:** a trailing `&` runs the command in the background. It's only allowed on a
   command that is a statement on its own. The interactive shell shows its job number (`[1] 4242`)
   for `fg`; a script shows nothing.
@@ -97,11 +99,13 @@ Version 0.2.
 
 ## Usage
 ```bash
-prsh                      # interactive shell
+prsh                      # interactive shell (else, without a terminal, reads a script from stdin)
 prsh script.prsh a b      # run a script; works with a #!/usr/bin/env prsh shebang
 prsh -c 'code' a b        # run code given on the command line
+cmd | prsh - a b          # run the script on stdin, with arguments
 prsh --check *.prsh       # check scripts without running them (syntax errors, exit code 1)
 prsh --translate s.prsh   # print the Python a script becomes, line for line
+prsh --help, --version    # also -h, -V
 ```
 - **Linters:** `--check` finds syntax errors only. For undefined names and typos, run a Python
   linter on the translated code, telling it about prsh's own names. Line numbers are yours,

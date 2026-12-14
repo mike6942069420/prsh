@@ -281,6 +281,15 @@ fn ctrl_c_and_ctrl_z() {
     p.pause(500);
     p.line("");
     p.expect("[1] done  sleep 0.2 &");
+    // A prsh whose output is captured isn't interactive: it reads a script from the terminal.
+    p.line(&format!("x = $({})", env!("CARGO_BIN_EXE_prsh")));
+    p.line("print(41 + 1)");
+    p.send("\x04");
+    p.line("print(repr(x))");
+    p.expect("'42'");
+    p.line(&format!("x = $({})", env!("CARGO_BIN_EXE_prsh")));
+    p.send("\x03");
+    p.expect("^C\n[tester@"); // Ctrl-C stops it too
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
 }

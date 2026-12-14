@@ -181,6 +181,7 @@ impl<'a> Sc<'a> {
         let mut copied = i;
         let mut depth = 0usize;
         let mut stmt = !paren; // at the start of a statement
+        let mut lambda = false; // the next `:` ends a lambda's parameters, not a block's header
         loop {
             if self.eof(i) {
                 if paren {
@@ -227,7 +228,8 @@ impl<'a> Sc<'a> {
                 }
                 b':' => {
                     i += 1;
-                    stmt = depth == 0 && !paren && self.at(i) != b'=';
+                    stmt = depth == 0 && !paren && self.at(i) != b'=' && !lambda;
+                    lambda &= depth != 0;
                 }
                 b'$' => {
                     out.push_str(&self.s[copied..i]);
@@ -246,6 +248,7 @@ impl<'a> Sc<'a> {
                         let f = self.s[i..j].contains(['f', 'F', 't', 'T']);
                         i = self.string(j, f)?;
                     } else {
+                        lambda |= depth == 0 && &self.s[i..j] == "lambda";
                         i = j;
                     }
                     stmt = false;
@@ -720,6 +723,16 @@ mod tests {
         );
         assert_eq!(tr("x = $(ls)"), r#"x = __prsh_sh__(1, "ls")"#);
         assert_eq!(tr("if a: $make"), r#"if a: __prsh_sh__(0, "make")"#);
+        // A lambda's `:` doesn't start a block: its body is a value.
+        assert_eq!(tr("f = lambda: $ls"), r#"f = lambda: __prsh_sh__(1, "ls")"#);
+        assert_eq!(
+            tr("g = lambda x=d[1:2]: $ls"),
+            r#"g = lambda x=d[1:2]: __prsh_sh__(1, "ls")"#
+        );
+        assert_eq!(
+            tr("if lambda: 0: $make"),
+            r#"if lambda: 0: __prsh_sh__(0, "make")"#
+        );
         assert_eq!(
             tr("$make; $(./run)"),
             r#"__prsh_sh__(0, "make"); __prsh_sh__(0, "./run")"#

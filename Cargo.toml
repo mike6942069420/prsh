@@ -2,9 +2,10 @@
 name = "prsh"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.95"
 description = "A shell whose language is Python"
 license = "GPL-3.0-only"
-repository = "https://github.com/mike6942069420/pyrs"
+repository = "https://github.com/mike6942069420/prsh"
 readme = "README.md"
 keywords = ["shell", "python"]
 categories = ["command-line-utilities"]

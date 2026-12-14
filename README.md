@@ -36,8 +36,21 @@ Version 0.2.
 - [x] A Nix package (`nix build`), tested in the Nix sandbox.
 - [x] Importing `.prsh` files as modules.
 - [x] Syntax highlighting in VS Code.
+- [x] Releases: tagged in git and published on crates.io.
 - [ ] Daily use as the main interactive shell for a while.
-- [ ] A tagged release, and a package in nixpkgs.
+- [ ] A package in nixpkgs.
+
+## Install
+- **Any Linux:** `cargo install prsh --locked`. It needs Rust 1.95 or newer, and Python 3.11 or
+  newer with its development files (`python3-dev` on Debian and Ubuntu, `python3-devel` on
+  Fedora). prsh runs on that Python.
+- **NixOS:** add the flake as an input, pinned to a release, and its overlay. `pkgs.prsh` is then
+  built with your system's nixpkgs:
+  ```nix
+  inputs.prsh.url = "github:mike6942069420/prsh/v0.2.0";
+  nixpkgs.overlays = [ inputs.prsh.overlays.default ];
+  environment.systemPackages = [ pkgs.prsh ];
+  ```
 
 ## The rules
 
@@ -150,8 +163,6 @@ prsh -h, --help           # the usage; -V, --version prints the version
 
 ## Building
 The Nix flake provides the toolchain and Python (`nix develop`, with nixpkgs' default `python3`), and the package (`nix build`).
-In a NixOS config, its overlay adds `pkgs.prsh`, built with the system's own nixpkgs:
-`nixpkgs.overlays = [ inputs.prsh.overlays.default ];`.
 ```bash
 cargo build --release
 cargo test        # unit tests, scripts (tests/scripts.rs) and real terminal sessions (tests/interactive.rs)

@@ -47,7 +47,7 @@ Version 0.2.
 - **NixOS:** add the flake as an input, pinned to a release, and its overlay. `pkgs.prsh` is then
   built with your system's nixpkgs:
   ```nix
-  inputs.prsh.url = "github:mike6942069420/prsh/v0.2.0";
+  inputs.prsh.url = "github:mike6942069420/prsh/v0.2.1";
   nixpkgs.overlays = [ inputs.prsh.overlays.default ];
   environment.systemPackages = [ pkgs.prsh ];
   ```

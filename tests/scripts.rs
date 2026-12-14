@@ -176,8 +176,8 @@ fn quoting() {
     ok(
         "quoting",
         r#"n = 1
-$(printf '[%s]' 'lit @n ${HOME} $(x)' "dq @n" a\ b "\$\@\"\\" "\x" ssh@host x$y nix#pkg @n)"#,
-        r#"[lit @n ${HOME} $(x)][dq 1][a b][$@"\][\x][ssh@host][x$y][nix#pkg][1]"#,
+$(printf '[%s]' 'lit @n ${HOME} $(x)' "dq @(n) @n me@n.com" a\ b "\$\@\"\\" "\x" ssh@host x$y nix#pkg @n)"#,
+        r#"[lit @n ${HOME} $(x)][dq 1 @n me@n.com][a b][$@"\][\x][ssh@host][x$y][nix#pkg][1]"#,
     );
     ok("continuation", "$(printf '[%s]' a\\\n  b)", "[a][b]");
     ok(

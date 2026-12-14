@@ -25,7 +25,7 @@ prsh keeps bash's speed and minimalism, with Python for all the logic. The parsi
 launching and line editing are written in Rust. Python only runs your own code.
 
 ## Status
-Version 0.2.
+Version 0.3.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   commands, failures as exceptions.
@@ -47,7 +47,7 @@ Version 0.2.
 - **NixOS:** add the flake as an input, pinned to a release, and its overlay. `pkgs.prsh` is then
   built with your system's nixpkgs:
   ```nix
-  inputs.prsh.url = "github:mike6942069420/prsh/v0.2.1";
+  inputs.prsh.url = "github:mike6942069420/prsh/v0.3.0";
   nixpkgs.overlays = [ inputs.prsh.overlays.default ];
   environment.systemPackages = [ pkgs.prsh ];
   ```
@@ -84,11 +84,12 @@ Version 0.2.
 
 ## Inside `$(...)`
 - **Words** are separated by spaces. Newlines count as spaces, so a long command can span lines.
-- **`'...'`** is fully literal. **`"..."`** is literal except for `${NAME}`, `$(...)`, `@name` and
-  `@(...)`. **`\`** escapes the next character.
+- **`'...'`** is fully literal. **`"..."`** is literal except for the forms with brackets,
+  `$(...)`, `${NAME}` and `@(...)`, which work anywhere in it: `"mail me@example.com"` stays
+  text, `"MONITOR=@(name)"` inserts a value. **`\`** escapes the next character.
 - **`$`, `@`, `~` and `#`** are special only at the start of a word, so `ssh me@host`,
-  `nix build .#pkg` and `a$b` stay literal. Inside `"..."`, `$` and `@` work anywhere. A word
-  that starts with a literal `@` needs quotes: `curl -d '@data.json'`.
+  `nix build .#pkg` and `a$b` stay literal. A word that starts with a literal `@` needs quotes:
+  `curl -d '@data.json'`.
 - **Expansions:** `$word` and `$(...)` inside a command insert that command's output as one
   argument. `~` is the home directory.
 - **Globs:** `*`, `?`, `[abc]`, `**`. `*` doesn't match dotfiles. A pattern that matches nothing

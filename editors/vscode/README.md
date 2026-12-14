@@ -17,7 +17,7 @@ ${EDITOR} = "vim"
 - **Python**, with VS Code's own Python grammar.
 - **Commands:** `$(...)` and `$word`, the command names, pipes, redirections, `&`, globs, `~` and
   quotes.
-- **Python values in commands:** `@name` and `@(expr)`.
+- **Python values in commands:** `@name` and `@(expr)`; inside double quotes, only `@(expr)`.
 - **Environment variables:** `${NAME}`.
 - **Errors:** `;`, `&&` and `||` inside a command, which prsh doesn't support.
 

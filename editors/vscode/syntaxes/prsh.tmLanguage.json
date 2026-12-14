@@ -69,7 +69,7 @@
             { "name": "constant.character.escape.prsh", "match": "\\\\[\"\\\\$@]" },
             { "include": "#env" },
             { "include": "#command" },
-            { "include": "#slot" }
+            { "include": "#slot-expr" }
           ]
         },
         { "name": "constant.character.escape.prsh", "match": "\\\\." },
@@ -78,6 +78,18 @@
     },
     "slot": {
       "patterns": [
+        { "include": "#slot-expr" },
+        {
+          "match": "(@)([A-Za-z_\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}]*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.variable.prsh" },
+            "2": { "name": "variable.other.prsh" }
+          }
+        }
+      ]
+    },
+    "slot-expr": {
+      "patterns": [
         {
           "name": "meta.embedded.python.prsh",
           "begin": "@\\(",
@@ -85,13 +97,6 @@
           "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.prsh" } },
           "endCaptures": { "0": { "name": "punctuation.section.embedded.end.prsh" } },
           "patterns": [{ "include": "source.python" }]
-        },
-        {
-          "match": "(@)([A-Za-z_\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}]*)",
-          "captures": {
-            "1": { "name": "punctuation.definition.variable.prsh" },
-            "2": { "name": "variable.other.prsh" }
-          }
         }
       ]
     }

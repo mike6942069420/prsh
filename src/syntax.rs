@@ -661,7 +661,7 @@ impl<'a> Sc<'a> {
                     }
                     i = self.sh_dollar(i, parts, slots)?;
                 }
-                b'@' if self.at(i + 1) == b'(' || is_ident_start(self.at(i + 1)) => {
+                b'@' if self.at(i + 1) == b'(' => {
                     if !lit.is_empty() {
                         parts.push(Part::Lit(std::mem::take(&mut lit), true));
                     }
@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(p.cmds[0].words[1], vec![Part::Lit("~/*.rs".into(), false)]);
         assert_eq!(p.cmds[1].redirs.len(), 2);
         assert_eq!(p.cmds[1].redirs[1].0, RedirKind::ErrToOut);
-        let p = parse("echo \"a ${HOME} @x\" 'b' c\\ d nix#x # comment").unwrap();
+        let p = parse("echo \"a ${HOME} @(x) @y\" 'b' c\\ d nix#x # comment").unwrap();
         let w = &p.cmds[0].words;
         assert_eq!(w.len(), 5);
         assert_eq!(
@@ -817,7 +817,8 @@ mod tests {
                 Part::Lit("a ".into(), true),
                 Part::Env("HOME".into()),
                 Part::Lit(" ".into(), true),
-                Part::Slot(0)
+                Part::Slot(0),
+                Part::Lit(" @y".into(), true) // in quotes, only `@(...)` inserts
             ]
         );
         assert_eq!(

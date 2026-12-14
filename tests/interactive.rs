@@ -501,3 +501,27 @@ fn ctrl_space_and_ctrl_x() {
     let history = std::fs::read_to_string(home.join(".prsh_history")).unwrap();
     assert_eq!(history, "$(echo @(6 * 7))\nx = $(echo hi)\nx\n$(echo ok)\n");
 }
+
+#[test]
+fn custom_prompt() {
+    let mut p = Pty::start("prompt", &[]);
+    // As in Python's REPL: `str(sys.ps1)` before each prompt, `sys.ps2` on continuation lines.
+    p.line("import sys, itertools; n = itertools.count(1)");
+    p.line("sys.ps1 = type('P', (), {'__str__': lambda s: f'#{next(n)}> '})()");
+    p.expect("#1> ");
+    p.line("sys.ps2 = '... '");
+    p.expect("#2> ");
+    p.send("if True:\r");
+    p.expect("... ");
+    p.send("print('in' + 'side')\r\r");
+    p.expect("inside");
+    p.expect("#3> ");
+    // A failing prompt prints its traceback, and the default is used.
+    p.line("sys.ps1 = type('B', (), {'__str__': lambda s: 1 / 0})()");
+    p.expect("ZeroDivisionError");
+    p.expect(":~]@ ");
+    p.line("del sys.ps1");
+    p.expect(":~]@ ");
+    p.line("exit()");
+    assert_eq!(p.exit_code(), 0);
+}

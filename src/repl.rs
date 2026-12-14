@@ -93,7 +93,7 @@ pub fn run() -> i32 {
                 .with_name("completion")
                 .with_text_style(Default::default()) // plain, or the file's color
                 .with_match_text_style(Default::default())
-                .with_marker(" "), // in place of the prompt's last space, so the line stays put
+                .with_marker(""), // in place of the prompt indicator (none), so the line stays put
         )))
         .with_edit_mode(Box::new(Emacs::new(keys)));
     let user = std::env::var("USER").unwrap_or_default();
@@ -105,7 +105,11 @@ pub fn run() -> i32 {
     loop {
         run::reap_jobs();
         let dir = short_dir();
-        let prompt = ShellPrompt(format!("[{user}@{host}:{dir}]"));
+        let (ps1, ps2) = Python::attach(|py| (python_prompt(py, "ps1"), python_prompt(py, "ps2")));
+        let prompt = ShellPrompt {
+            ps1: ps1.unwrap_or_else(|| format!("\x1b[92m[{user}@{host}:{dir}]@\x1b[0m ")),
+            ps2: ps2.unwrap_or_default(),
+        };
         terminal_marks(&host, &dir);
         let signal = loop {
             match rl.read_line(&prompt) {
@@ -163,30 +167,51 @@ fn enter(mut rl: Reedline) -> Reedline {
     rl
 }
 
-struct ShellPrompt(String);
+/// `str(sys.ps1)` or `str(sys.ps2)`, evaluated before each prompt, when `.prshrc` sets it. If that
+/// fails, the traceback is printed and the default is used.
+fn python_prompt(py: Python, name: &str) -> Option<String> {
+    let value = py.import("sys").ok()?.getattr(name).ok()?;
+    let text = value.str().and_then(|s| s.extract());
+    run::flush_python(py);
+    text.map_err(|e| {
+        if let Outcome::Interrupted = report(py, e) {
+            println!(); // after the terminal's ^C
+        }
+    })
+    .ok()
+}
+
+/// The prompt as text: colors are escape sequences in it, as in Python's own `sys.ps1`.
+struct ShellPrompt {
+    ps1: String,
+    ps2: String,
+}
 
 impl Prompt for ShellPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
-        Cow::Owned(format!("{}@", self.0))
+        Cow::Borrowed(&self.ps1)
     }
     fn render_prompt_right(&self) -> Cow<'_, str> {
         Cow::Borrowed("")
     }
     fn render_prompt_indicator(&self, _: PromptEditMode) -> Cow<'_, str> {
-        Cow::Borrowed(" ")
+        Cow::Borrowed("")
     }
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        Cow::Borrowed("")
+        Cow::Borrowed(&self.ps2)
     }
     fn render_prompt_history_search_indicator(&self, s: PromptHistorySearch) -> Cow<'_, str> {
         let failing = match s.status {
             PromptHistorySearchStatus::Passing => "",
             PromptHistorySearchStatus::Failing => "failing ",
         };
-        Cow::Owned(format!(" ({failing}search: {}) ", s.term))
+        Cow::Owned(format!("({failing}search: {}) ", s.term))
     }
     fn get_prompt_color(&self) -> Color {
-        Color::LightGreen
+        Color::Default
+    }
+    fn get_prompt_multiline_color(&self) -> Color {
+        Color::Default
     }
 }
 

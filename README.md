@@ -25,7 +25,7 @@ prsh keeps bash's speed and minimalism, with Python for all the logic. The parsi
 launching and line editing are written in Rust. Python only runs your own code.
 
 ## Status
-Version 0.3.
+Version 0.4.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   commands, failures as exceptions.
@@ -47,7 +47,7 @@ Version 0.3.
 - **NixOS:** add the flake as an input, pinned to a release, and its overlay. `pkgs.prsh` is then
   built with your system's nixpkgs:
   ```nix
-  inputs.prsh.url = "github:mike6942069420/prsh/v0.3.0";
+  inputs.prsh.url = "github:mike6942069420/prsh/v0.4.0";
   nixpkgs.overlays = [ inputs.prsh.overlays.default ];
   environment.systemPackages = [ pkgs.prsh ];
   ```
@@ -135,6 +135,17 @@ prsh -h, --help           # the usage; -V, --version prints the version
   Python prsh was built with.
 - **`~/.prshrc`** is run by interactive shells only, in the prompt's namespace. Put your imports
   and helper functions there.
+- **The prompt** is `[user@host:dir]@`, unless `sys.ps1` is set, as in Python: its `str()` is
+  taken before each prompt, so an object whose `__str__` computes it can show anything. Colors
+  are escape sequences in the text. `sys.ps2` goes before continuation lines. If `str()` fails,
+  its traceback is printed and the default is used.
+  ```python
+  import os, sys
+  class Prompt:
+      def __str__(self):
+          return f"\x1b[34m{os.path.basename(os.getcwd())}\x1b[0m> "
+  sys.ps1 = Prompt()
+  ```
 - **History** is saved to `~/.prsh_history` after each command, one entry per line (newlines
   inside a block are written `<\n>`). The file is created readable only by you.
 - **Enter** runs what you typed, wherever the cursor is, as soon as it's complete, even a

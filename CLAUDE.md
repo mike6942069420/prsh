@@ -23,7 +23,7 @@ When there is a choice, prefer removing a feature or rule over adding one, and s
 - `cargo test`: everything. Run it inside `nix develop` so it links the flake's Python. Run one test with `cargo test <name>`, e.g. `cargo test pipes_and_redirections`.
   - Unit tests in `src/syntax.rs` (translator, shell parser) and `src/repl.rs` (completion context).
   - `tests/scripts.rs` runs the real binary (mostly `prsh -c`, also script files, `.prsh` modules and `--check`) in a fresh directory, which is also `HOME`, and checks stdout, stderr and the exit code. Add a case here for any behaviour change.
-  - `tests/interactive.rs` drives the REPL through a pseudo-terminal (`forkpty`): prompt, multi-line blocks, paste, Ctrl-C/Ctrl-Z/fg, background jobs, `.prshrc`, editing keys, Ctrl-R, history, completion, Ctrl-Space and Ctrl-X. Its `expect()` waits for text in output with escape sequences stripped. Never run prsh by hand with the real `HOME`: it would write to the user's `~/.prsh_history`.
+  - `tests/interactive.rs` drives the REPL through a pseudo-terminal (`forkpty`): prompt (and `sys.ps1`/`sys.ps2`), multi-line blocks, paste, Ctrl-C/Ctrl-Z/fg, background jobs, `.prshrc`, editing keys, Ctrl-R, history, completion, Ctrl-Space and Ctrl-X. Its `expect()` waits for text in output with escape sequences stripped. Never run prsh by hand with the real `HOME`: it would write to the user's `~/.prsh_history`.
 - `cargo fmt` and `cargo clippy --all-targets`. Keep clippy at zero warnings.
 - **Versions:** the flake pins nixpkgs and uses its `python3`. pyo3's newest release decides the newest Python it can link (check `max:` in pyo3-ffi's `build.rs`). libc stays on the stable 0.2 series.
 
@@ -58,6 +58,7 @@ Three steps, across three source files:
 - during Ctrl-R, `Multiple` events don't apply, so Enter falls through to reedline's own `Enter` (take the match);
 - completion: `context()` decides between command, file (`files()`, with escaping, colored from `LS_COLORS` by the `lscolors` crate) and Python-name completion, shown in a `ColumnarMenu`;
 - history: `FileBackedHistory` only writes the file when dropped, so `run` calls `sync_history()` after each command;
+- the prompt is `str(sys.ps1)` when set (`python_prompt`, before each prompt), else `[user@host:dir]@` in green; all of it is the left prompt, with an empty indicator and menu marker so the line never shifts;
 - OSC 7 / 133 / title escapes.
 
 ## Things that are easy to break

@@ -13,7 +13,7 @@ const USAGE: &str =
        prsh -c CODE [ARG...]      run CODE
        prsh --check FILE...       check scripts without running them
        prsh --translate FILE...   print the Python they become
-       prsh --help | --version";
+       prsh -h | --help, -V | --version";
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();

@@ -105,7 +105,7 @@ prsh -c 'code' a b        # run code given on the command line
 cmd | prsh - a b          # run the script on stdin, with arguments
 prsh --check *.prsh       # check scripts without running them (syntax errors, exit code 1)
 prsh --translate s.prsh   # print the Python a script becomes, line for line
-prsh --help, --version    # also -h, -V
+prsh -h, --help           # the usage; -V, --version prints the version
 ```
 - **Linters:** `--check` finds syntax errors only. For undefined names and typos, run a Python
   linter on the translated code, telling it about prsh's own names. Line numbers are yours,

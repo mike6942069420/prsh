@@ -66,7 +66,7 @@ Three steps, across three source files:
 ## Things that are easy to break
 
 - **Job control only exists when interactive** (`TERM` in `run.rs` is set by `init_job_control`). Then each pipeline gets its own process group and the terminal via `tcsetpgrp`. The `pre_exec` closure must reset the signals the shell ignores, and only use async-signal-safe libc calls.
-- **Children must start with default signals** (`yes | head` must terminate; tests check `SigBlk`/`SigIgn` are 0). Ignored signals are inherited. Python ignores SIGPIPE and SIGXFSZ: `init_python` gives SIGXFSZ its default back, and `Command` resets SIGPIPE in children.
+- **Children must start with default signals** (`yes | head` must terminate; tests check `SigBlk`/`SigIgn` are 0). Ignored signals are inherited. Python ignores SIGPIPE and SIGXFSZ: `init_python` gives SIGXFSZ its default back, and `Command` resets SIGPIPE in children. `init_python` also resets SIGCHLD, which may arrive ignored from prsh's parent: the kernel would then drop exit statuses.
 - **Python's `sys.stdout` is buffered.** `run::flush_python` runs before spawning, so output stays in order when redirected, and after each REPL command, so output without a final newline shows up at once.
 - **Environment writes go through `os.environ`** (`env_set`) so Python's cached copy stays in sync. Reads use `std::env::var_os`. Never call `std::env::set_var`.
 - **The import hook uses private Python API** (`_frozen_importlib_external`, `_get_supported_file_loaders`) to avoid importing `importlib.machinery` at startup (~0.6 ms). `source_to_code` takes `*_, **__` because 3.15 added an argument. `path_stats` raising `OSError` is what turns off `__pycache__`. Check these when moving to a new Python.

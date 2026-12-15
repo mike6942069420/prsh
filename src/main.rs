@@ -89,6 +89,8 @@ fn fail(msg: &str) -> i32 {
 ///
 /// Python also ignores SIGPIPE and SIGXFSZ. Programs started by the shell would inherit an
 /// ignored SIGXFSZ, so it gets its default back; `Command` already resets SIGPIPE in children.
+/// So does SIGCHLD, which whatever started prsh may have left ignored: the kernel then drops exit
+/// statuses, and a failing command would look like a success.
 ///
 /// Code is compiled without column positions: a translated line is longer than the line the
 /// user wrote, so tracebacks would mark the wrong part of it with `^^^`.
@@ -106,6 +108,7 @@ fn init_python() {
         }
         ffi::PyEval_SaveThread();
         libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
     }
     Python::attach(|py| -> PyResult<()> {
         let b = py.import("builtins")?;
@@ -206,34 +209,32 @@ fn compile<'py>(
     } else {
         b.call_method1("compile", (&code, filename, "exec"))
     };
-    let compiled = compiled.inspect_err(|e| show_original_line(py, e, src))?;
+    let compiled = compiled.inspect_err(|e| show_original_line(py, e, src, &code))?;
     Ok((code, compiled))
 }
 
-/// A syntax error found by Python points into the translated code: show the user's line instead.
-fn show_original_line(py: Python, e: &PyErr, src: &str) {
+/// A syntax error found by Python points into the translated code. On a line the translation
+/// changed, show the user's line, without a column: counted in the translated line, it would mark
+/// the wrong place.
+fn show_original_line(py: Python, e: &PyErr, src: &str, code: &str) {
     if !e.is_instance_of::<PySyntaxError>(py) {
         return;
     }
     let v = e.value(py);
-    if let Some(line) = v
+    let Some(line) = v
         .getattr("lineno")
         .ok()
         .and_then(|l| l.extract::<usize>().ok())
-    {
-        let original = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
-        let shown = v
-            .getattr("text")
-            .ok()
-            .and_then(|t| t.extract::<String>().ok())
-            .unwrap_or_default();
-        if shown.trim_end() != original {
-            let _ = v.setattr("text", original);
-            let _ = v.setattr("offset", py.None());
-            let _ = v.setattr("end_offset", py.None());
-            // Python 3.14+ keeps the source here and prints the line (and typo hints) from it.
-            let _ = v.setattr("_metadata", py.None());
-        }
+    else {
+        return;
+    };
+    let original = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
+    if code.lines().nth(line.saturating_sub(1)).unwrap_or("") != original {
+        let _ = v.setattr("text", original);
+        let _ = v.setattr("offset", py.None());
+        let _ = v.setattr("end_offset", py.None());
+        // Python 3.14+ keeps the source here and prints the line (and typo hints) from it.
+        let _ = v.setattr("_metadata", py.None());
     }
 }
 

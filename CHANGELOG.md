@@ -3,6 +3,12 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.4.1 (2026-12-15)
+- Fixed: started with SIGCHLD ignored (inherited from whatever launched it), prsh lost exit
+  statuses, so a failing command looked like a success. SIGCHLD now gets its default back.
+- Fixed: a syntax error in a script file, on a line with `$` or `@`, no longer shows a `^` at the
+  wrong column.
+
 ## 0.4.0 (2026-12-15)
 - The prompt can be set, as in Python: `sys.ps1` (a string, or an object whose `__str__` runs
   before each prompt) and `sys.ps2` before continuation lines. If it fails, the traceback is

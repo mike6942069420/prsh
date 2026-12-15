@@ -312,6 +312,29 @@ fn commands_get_default_signals() {
 }
 
 #[test]
+fn an_ignored_sigchld_is_not_inherited() {
+    // With SIGCHLD ignored, the kernel drops exit statuses: a failure would look like success.
+    use std::os::unix::process::CommandExt;
+    let d = dir("sigchld");
+    let code = "$(grep -E '^SigIgn' /proc/self/status)\n$(false)";
+    let mut c = Command::new(env!("CARGO_BIN_EXE_prsh"));
+    c.args(["-c", code]).current_dir(&d).env("HOME", &d);
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let o = c.output().unwrap();
+    assert_eq!(
+        (String::from_utf8_lossy(&o.stdout).as_ref(), o.status.code()),
+        ("SigIgn:\t0000000000000000\n", Some(1)),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
 fn failures_are_exceptions() {
     let code = r#"
 try:
@@ -434,6 +457,19 @@ fn tracebacks_show_the_users_line_unmarked() {
         "{}",
         o.err
     );
+    // The same for a syntax error (Python reads the line from the file); on a line the
+    // translation didn't change, the ^ stays.
+    std::fs::write(d.join("e.prsh"), "x = 1\ny = $(echo a @(x)) +* 2\n").unwrap();
+    let o = run_in(&d, &["e.prsh"], "");
+    assert!(
+        o.err
+            .ends_with("line 2\n    y = $(echo a @(x)) +* 2\nSyntaxError: invalid syntax\n"),
+        "{}",
+        o.err
+    );
+    std::fs::write(d.join("p.prsh"), "y = 1 +* 2\n").unwrap();
+    let o = run_in(&d, &["p.prsh"], "");
+    assert!(o.err.contains("y = 1 +* 2\n           ^\n"), "{}", o.err);
 }
 
 #[test]

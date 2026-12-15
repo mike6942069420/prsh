@@ -25,7 +25,7 @@ prsh keeps bash's speed and minimalism, with Python for all the logic. The parsi
 launching and line editing are written in Rust. Python only runs your own code.
 
 ## Status
-Version 0.4.
+Version 0.5.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   commands, failures as exceptions.
@@ -47,7 +47,7 @@ Version 0.4.
 - **NixOS:** add the flake as an input, pinned to a release, and its overlay. `pkgs.prsh` is then
   built with your system's nixpkgs:
   ```nix
-  inputs.prsh.url = "github:mike6942069420/prsh/v0.4.1";
+  inputs.prsh.url = "github:mike6942069420/prsh/v0.5.0";
   nixpkgs.overlays = [ inputs.prsh.overlays.default ];
   environment.systemPackages = [ pkgs.prsh ];
   ```
@@ -153,9 +153,10 @@ prsh -h, --help           # the usage; -V, --version prints the version
   automatically) when the input isn't finished: an open bracket or quote, a line ending with `:`,
   or an indented line inside a block. An empty line runs the block, typed or recalled from
   history. Pasted text is inserted as it is, and runs on Enter.
-- **Tab** completes commands, files (dotfiles included) and Python names, without adding a
-  space. With several choices it completes what they share and lists them, files colored like
-  `ls` does (from `LS_COLORS`); the arrow keys move through the list, Enter takes one.
+- **Tab** completes commands, files (dotfiles included) and Python names. As in bash, a command
+  or file gets a space after it once completed, a directory gets `/`, and a Python name nothing.
+  With several choices it completes what they share and lists them, files colored like `ls` does
+  (from `LS_COLORS`); the arrow keys move through the list, Enter takes one.
 - **Ctrl-Space** types `$(`; **Ctrl-X** types `)` at the end of the line and runs it, like Enter.
 - **Ctrl-R** searches the history for the text you type. Ctrl-R again goes to older matches,
   Enter puts the match on the line (Enter again runs it, unlike bash), Ctrl-G or Esc cancels.

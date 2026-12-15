@@ -302,17 +302,24 @@ fn completion() {
         ("f0", "zero"),
         ("f1", "one"),
         ("f2", "two"),
+        ("pair_1", ""),
+        ("pair_2", ""),
     ];
     let mut p = Pty::start("completion", &files);
     std::fs::create_dir_all(p.home.join("my dir/sub")).unwrap();
     std::fs::write(p.home.join("my dir/a b.txt"), "content").unwrap();
-    // Commands, then files; one candidate completes at once, without adding a space.
+    // Commands, then files; one candidate completes at once, followed by a space (as in bash).
     p.send("$(ech\t");
-    p.expect("$(echo");
-    p.send(" som\t");
-    p.expect("some_file.txt");
+    p.expect("$(echo ");
+    p.send("som\t");
+    p.expect("$(echo some_file.txt ");
     p.send(")\r");
     p.expect("some_file.txt\n");
+    // Several candidates: only what they share, without a space.
+    p.send("$(echo pa\t");
+    p.expect("$(echo pair_");
+    p.send("x)\r");
+    p.expect("pair_x\n");
     // Special characters are escaped; a directory ends with `/` and lists its entries.
     p.send("$(cat my\t");
     p.expect("my\\ dir/");
@@ -321,7 +328,7 @@ fn completion() {
     // The open menu doesn't move the line.
     assert!(!p.out.contains(">|"), "{}", p.out);
     p.send("a\t)\r");
-    p.expect("$(cat my\\ dir/a\\ b.txt)\ncontent");
+    p.expect("$(cat my\\ dir/a\\ b.txt )\ncontent");
     // Tab completes again rather than moving in the list; arrows move, Enter takes the choice.
     for keys in ["$(cat f\t", "\t", "\t", "\r)\r"] {
         p.send(keys);
@@ -339,9 +346,24 @@ fn completion() {
     p.send("$(cat ~/my\t");
     p.expect("~/my\\ dir/");
     p.send("\x15");
-    // Python names and attributes.
+    // A file picked from the menu, or typed in quotes, is followed by a space too.
+    for keys in ["$(echo pa\t", "\x1b[C", "\r", "X"] {
+        p.send(keys);
+        p.pause(100);
+    }
+    p.expect("$(echo pair_2 X");
+    p.send("\x15");
+    p.send("$(echo \"onl\t");
+    p.pause(100);
+    p.send("X");
+    p.expect("$(echo only.txt X");
+    p.send("\x15");
+    // Python names and attributes, without a space: `.` or `(` usually follows.
     p.send("pri\t");
-    p.expect("print");
+    p.pause(100);
+    p.send("X");
+    p.expect("printX");
+    p.send("\x08");
     p.send("('ok' + 'ay')\r");
     p.expect("okay");
     p.send("import os.path as osp\r");
@@ -504,9 +526,11 @@ fn ctrl_space_and_ctrl_x() {
 
 #[test]
 fn custom_prompt() {
-    let mut p = Pty::start("prompt", &[]);
+    let mut p = Pty::start("prompt", &[("f0", ""), ("f1", "")]);
     // As in Python's REPL: `str(sys.ps1)` before each prompt, `sys.ps2` on continuation lines.
     p.line("import sys, itertools; n = itertools.count(1)");
+    p.line("print(hasattr(sys, 'ps1'), hasattr(sys, 'ps2'))");
+    p.expect("False False"); // not set until you set them
     p.line("sys.ps1 = type('P', (), {'__str__': lambda s: f'#{next(n)}> '})()");
     p.expect("#1> ");
     p.line("sys.ps2 = '... '");
@@ -520,6 +544,24 @@ fn custom_prompt() {
     p.line("sys.ps1 = type('B', (), {'__str__': lambda s: 1 / 0})()");
     p.expect("ZeroDivisionError");
     p.expect(":~]@ ");
+    // Ctrl-C while a slow prompt is computed: a fresh line, then the default prompt.
+    p.line("import time; slow = [1]");
+    p.line("sys.ps1 = type('S', (), {'__str__': lambda s: slow and slow.pop() and time.sleep(5) or 'quick> '})()");
+    p.pause(300);
+    p.send("\x03");
+    p.expect("^C\n");
+    p.expect(":~]@ ");
+    p.line("pass");
+    p.expect("quick> ");
+    // A prompt without a trailing space stays put when the completion menu opens.
+    p.line("sys.ps1 = '»'");
+    p.send("$(cat f\t");
+    p.pause(300);
+    assert!(!p.out.contains("» $(cat f"), "{}", p.out);
+    p.expect("»$(cat f");
+    p.send("\x1b");
+    p.pause(100);
+    p.send("\x15");
     p.line("del sys.ps1");
     p.expect(":~]@ ");
     p.line("exit()");

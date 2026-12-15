@@ -3,6 +3,10 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.5.0 (2026-12-15)
+- Tab: as in bash, a completed command or file is followed by a space (a directory by `/`, a
+  Python name by nothing). With several choices, Tab still completes only what they share.
+
 ## 0.4.1 (2026-12-15)
 - Fixed: started with SIGCHLD ignored (inherited from whatever launched it), prsh lost exit
   statuses, so a failing command looked like a success. SIGCHLD now gets its default back.

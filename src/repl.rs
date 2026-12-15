@@ -419,7 +419,9 @@ fn context(s: &str) -> Ctx {
 impl Completer for Shell {
     fn complete(&mut self, line: &str, pos: usize) -> reedline::CompletionResult {
         let before = &line[..pos];
-        let (start, mut found) = match context(before) {
+        let ctx = context(before);
+        let shell = !matches!(ctx, Ctx::Python);
+        let (start, mut found) = match ctx {
             Ctx::Nothing => (pos, Vec::new()),
             Ctx::Command(start) if !before[start..].contains('/') => {
                 (start, commands(&before[start..]))
@@ -429,6 +431,8 @@ impl Completer for Shell {
         };
         for s in &mut found {
             s.span = Span::new(start, pos);
+            // As in bash: a command or file is followed by a space once taken; a directory isn't.
+            s.append_whitespace = shell && !s.value.ends_with('/');
         }
         reedline::CompletionResult::fresh(found)
     }

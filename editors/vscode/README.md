@@ -24,3 +24,11 @@ ${EDITOR} = "vim"
 ## Not included
 Error checking and completion: the Python extension doesn't analyse `.prsh` files. Run
 `prsh --check` for syntax errors.
+
+## Changelog
+- **0.1.5** (2026-12-16): this changelog.
+- **0.1.4** (2026-12-14): inside double quotes, only `@(expr)` is highlighted as a Python value,
+  as prsh 0.3 reads it.
+- **0.1.3** (2026-12-14): new publisher, `mike6942069420`.
+- **0.1.2** (2026-12-13): an icon for `.prsh` files.
+- **0.1.1** (2026-12-13): first version.

@@ -65,21 +65,13 @@ pub fn run() -> i32 {
             ReedlineEvent::Enter,
         ]),
     );
-    keys.add_binding(
-        KeyModifiers::CONTROL,
-        KeyCode::Char(' '),
-        ReedlineEvent::Edit(vec![EditCommand::InsertString("$(".into())]),
-    );
-    // Ctrl-X closes it at the end of the line, then does what Enter does.
+    // Ctrl-X switches shell mode (closing the menu; nothing during Ctrl-R).
     keys.add_binding(
         KeyModifiers::CONTROL,
         KeyCode::Char('x'),
         ReedlineEvent::Multiple(vec![
-            ReedlineEvent::Edit(vec![
-                EditCommand::MoveToEnd { select: false },
-                EditCommand::InsertString(")".into()),
-            ]),
-            ReedlineEvent::ExecuteHostCommand(String::new()),
+            ReedlineEvent::Esc,
+            ReedlineEvent::ExecuteHostCommand("mode".into()),
         ]),
     );
     let mut rl = Reedline::create()
@@ -102,17 +94,25 @@ pub fn run() -> i32 {
     let host = String::from_utf8_lossy(&host[..host.iter().position(|&c| c == 0).unwrap_or(0)])
         .into_owned();
 
+    let mut shell = true;
     loop {
         run::reap_jobs();
         let dir = short_dir();
         let (ps1, ps2) = Python::attach(|py| (python_prompt(py, "ps1"), python_prompt(py, "ps2")));
-        let prompt = ShellPrompt {
+        let mut prompt = ShellPrompt {
             ps1: ps1.unwrap_or_else(|| format!("\x1b[92m[{user}@{host}:{dir}]@\x1b[0m ")),
             ps2: ps2.unwrap_or_default(),
+            shell,
         };
         terminal_marks(&host, &dir);
+        rl = switch_line(rl, shell); // in shell mode, the line starts as `$()`, the cursor inside
         let signal = loop {
             match rl.read_line(&prompt) {
+                Ok(Signal::HostCommand(c)) if c == "mode" => {
+                    shell = !shell;
+                    prompt.shell = shell;
+                    rl = switch_line(rl, shell);
+                }
                 Ok(Signal::HostCommand(_)) => rl = enter(rl),
                 other => break other,
             }
@@ -146,8 +146,43 @@ pub fn run() -> i32 {
     }
 }
 
-/// Enter runs the input, wherever the cursor is, unless it is `unfinished`: then it adds a line,
-/// indented like the previous one (one level more after `:`).
+/// Works on the cursor's line, trimmed (keeping its indentation in a block). To shell mode, it goes
+/// in `$()` unless it is one command already; back, one comes out of its `$()` or `$`. The cursor
+/// stays on its character.
+fn switch_line(mut rl: Reedline, shell: bool) -> Reedline {
+    let input = rl.current_buffer_contents();
+    let pos = rl.current_insertion_point();
+    let start = input[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let end = input[pos..].find('\n').map_or(input.len(), |i| pos + i);
+    let line = input[start..end].trim();
+    let spaces = input[start..end].len() - input[start..end].trim_start().len();
+    let indent = input
+        .get(start..start + spaces)
+        .filter(|_| start > 0)
+        .unwrap_or("");
+    let pos = (pos - start).saturating_sub(spaces).min(line.len());
+    let (line, pos) = match syntax::command(line) {
+        Some((text, start)) if !shell => {
+            (text.to_string(), pos.saturating_sub(start).min(text.len()))
+        }
+        None if shell => (format!("$({line})"), pos + 2),
+        _ => (line.to_string(), pos),
+    };
+    let position = start + indent.len() + pos;
+    let input = format!("{}{indent}{line}{}", &input[..start], &input[end..]);
+    rl.run_edit_commands(&[
+        EditCommand::Clear,
+        EditCommand::InsertString(input),
+        EditCommand::MoveToPosition {
+            position,
+            select: false,
+        },
+    ]);
+    rl
+}
+
+/// Enter runs the input, wherever the cursor is, unless it is `unfinished`: then it adds a line
+/// after the cursor's, indented like it (one level more after `:`).
 fn enter(mut rl: Reedline) -> Reedline {
     let input = rl.current_buffer_contents();
     if !unfinished(input) {
@@ -155,15 +190,17 @@ fn enter(mut rl: Reedline) -> Reedline {
         rl.run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(input)]);
         return rl.with_immediately_accept(true); // the next `read_line` returns the input
     }
-    let last = input[..rl.current_insertion_point()]
-        .rsplit('\n')
-        .next()
-        .unwrap_or("");
-    let mut indent: String = last.chars().take_while(|c| c.is_whitespace()).collect();
-    if last.trim_end().ends_with(':') {
+    let pos = rl.current_insertion_point();
+    let start = input[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line = input[start..].split('\n').next().unwrap_or("");
+    let mut indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+    if line.trim_end().ends_with(':') {
         indent.push_str("    ");
     }
-    rl.run_edit_commands(&[EditCommand::InsertString(format!("\n{indent}"))]);
+    rl.run_edit_commands(&[
+        EditCommand::MoveToLineEnd { select: false },
+        EditCommand::InsertString(format!("\n{indent}")),
+    ]);
     rl
 }
 
@@ -185,11 +222,16 @@ fn python_prompt(py: Python, name: &str) -> Option<String> {
 struct ShellPrompt {
     ps1: String,
     ps2: String,
+    /// Shell mode: the space that ends `ps1` shows as a red dot.
+    shell: bool,
 }
 
 impl Prompt for ShellPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.ps1)
+        match self.ps1.strip_suffix(' ') {
+            Some(ps1) if self.shell => Cow::Owned(format!("{ps1}\x1b[91m•\x1b[0m")),
+            _ => Cow::Borrowed(&self.ps1),
+        }
     }
     fn render_prompt_right(&self) -> Cow<'_, str> {
         Cow::Borrowed("")

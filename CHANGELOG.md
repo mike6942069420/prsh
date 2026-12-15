@@ -3,6 +3,14 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.6.0 (2026-12-16)
+- The interactive shell starts in shell mode: each new line starts as `$()`, the cursor inside,
+  and the prompt's last space is a red dot. Ctrl-X switches it, putting the line in `$()` or
+  taking it out. Ctrl-Space (typed `$(`) and the old Ctrl-X (typed `)` and ran the line) are
+  removed.
+- Enter in an unfinished block adds the new line after the cursor's line, instead of splitting
+  that line at the cursor.
+
 ## 0.5.0 (2026-12-15)
 - Tab: as in bash, a completed command or file is followed by a space (a directory by `/`, a
   Python name by nothing). With several choices, Tab still completes only what they share.

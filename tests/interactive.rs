@@ -11,6 +11,8 @@ struct Pty {
     out: String,
     seen: usize,
     home: PathBuf,
+    /// The output with its escape sequences, for colors.
+    raw: String,
 }
 
 impl Pty {
@@ -59,10 +61,15 @@ impl Pty {
             pid,
             out: String::new(),
             seen: 0,
+            raw: String::new(),
             home,
         };
         p.expect("[tester@"); // the prompt: [user@host:dir]@
+        // It starts in shell mode; Ctrl-X on the bare `$()` leaves it and clears the line.
+        p.expect(":~]@•$()");
+        p.send("\x18");
         p.expect(":~]@ ");
+        p.pause(100);
         p
     }
 
@@ -87,8 +94,9 @@ impl Pty {
             for _ in data.windows(4).filter(|w| w == b"\x1b[6n") {
                 self.send("\x1b[1;1R");
             }
-            self.out
-                .push_str(&strip_escapes(&String::from_utf8_lossy(data)));
+            let text = String::from_utf8_lossy(data);
+            self.out.push_str(&strip_escapes(&text));
+            self.raw.push_str(&text);
         }
     }
 
@@ -120,6 +128,24 @@ impl Pty {
         self.send(s);
         self.send("\r");
         self.expect(&format!("{s}\n"));
+    }
+
+    /// Types a key bound to a host command (Ctrl-X, Enter) and waits until the shell has taken it,
+    /// which it shows by asking twice where the cursor is: reedline drops the keys that come with
+    /// it in the same burst of input.
+    #[track_caller]
+    fn host(&mut self, key: &str) {
+        let asked = self.raw.matches("\x1b[6n").count() + 2;
+        self.send(key);
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.raw.matches("\x1b[6n").count() < asked {
+            assert!(
+                Instant::now() < end,
+                "{key:?} not taken; output:\n{}",
+                &self.out[self.seen..]
+            );
+            self.read_for(Duration::from_millis(20));
+        }
     }
 
     fn pause(&mut self, ms: u64) {
@@ -208,6 +234,10 @@ fn everyday_session() {
     p.expect("oneline 1");
     p.send("print('mid' + 'dle')\x01\r");
     p.expect("middle");
+    // Unfinished, the new line goes after the cursor's, indented after it.
+    p.send("if True:\x02\r");
+    p.send("print('in' + 'side')\r\r");
+    p.expect("inside");
     p.send("print($pwd.startswith('/'), 'x' +\r'y')\r");
     p.expect("True xy");
     // Captured commands keep the terminal as stdin (fzf-style programs work).
@@ -502,26 +532,124 @@ fn blocks_and_paste() {
 }
 
 #[test]
-fn ctrl_space_and_ctrl_x() {
-    let mut p = Pty::start("ctrl_space", &[]);
-    p.send("\x00");
-    p.expect(":~]@ $(");
-    p.send("echo @(6 * 7))\r");
-    p.expect("42\n");
-    // At the cursor, like any typed text.
-    p.send("x = echo hi)\x01\x06\x06\x06\x06\x00");
-    p.expect(":~]@ x = $(echo hi)");
+fn shell_mode() {
+    let mut p = Pty::start("shell_mode", &[("pair_1", ""), ("pair_2", "")]);
+    // Keys typed one at a time, waiting after Ctrl-X and Enter until the shell has taken them.
+    let keys = |p: &mut Pty, keys: &[&str]| {
+        for k in keys {
+            if *k == "\x18" || k.ends_with('\r') {
+                p.host(k);
+            } else {
+                p.send(k);
+                p.pause(100);
+            }
+        }
+    };
+    // Ctrl-X turns the space that ends the prompt into a red dot and puts the line in `$()`, the
+    // cursor staying on its character; back, the line comes out of its `$()` or `$`. Spaces around
+    // the line go.
+    keys(&mut p, &[" echo hi \x01\x06\x06", "\x18", "X"]);
+    p.expect(":~]@•$(eXcho hi)");
+    assert!(p.raw.contains(":~]@\x1b[0m\x1b[91m•\x1b[0m"), "{:?}", p.raw);
+    keys(&mut p, &["\x18", "Y"]);
+    p.expect(":~]@ eXYcho hi");
+    keys(&mut p, &["\x15\x0b$ls", "\x18"]);
+    p.expect(":~]@•$ls"); // one command already
+    keys(&mut p, &["\x18", "X"]);
+    p.expect(":~]@ lsX");
+    keys(&mut p, &["\x15\x0b $(ls) ", "\x18", "X"]);
+    p.expect(":~]@•$(ls)X");
+    keys(&mut p, &["\x7f", "\x18", "X"]);
+    p.expect(":~]@ lsX");
+    // `$(` and `)` around anything count, so switching back and forth gives back the line.
+    keys(&mut p, &["\x15\x0b (x) ", "\x18", "\x18", "\x18", "Y"]);
+    p.expect(":~]@•$((x)Y)");
+    keys(
+        &mut p,
+        &["\x18", "\x15\x0bfor i in $(", "\x18", "\x18", "\x18", "Y"],
+    );
+    p.expect(":~]@•$(for i in $(Y)");
+    keys(&mut p, &["\x18", "\x15\x0ba)", "\x18", "Y"]);
+    p.expect(":~]@•$(a)Y)");
+    keys(&mut p, &["\x18"]);
+    p.expect(":~]@ a)Y");
+    // A `$` and a method call is one command too.
+    keys(&mut p, &["\x15\x0b$ls.split()", "\x18", "\x18", "Y"]);
+    p.expect(":~]@ ls.split()Y");
+    // So an empty line gets `$()`, and a bare `$()` goes. A line that isn't one command stays.
+    keys(&mut p, &["\x15\x0b", "\x18"]);
+    p.expect(":~]@•$()");
+    keys(&mut p, &["\x15\x0b'a' + $(echo b)", "\x18"]);
+    p.expect(":~]@ 'a' + $(echo b)");
     p.send("\r");
-    p.send("x\r");
-    p.expect("'hi'\n");
-    // Ctrl-X closes the block at the end of the line and runs it.
-    p.send("\x00echo ok\x01\x18");
-    p.expect(":~]@ $(echo ok)\nok\n");
-    p.send("\x04");
+    p.expect("'ab'\n");
+    keys(&mut p, &["\x18", "\x18", "print('p' + 'y')\r"]);
+    p.expect(":~]@ print('p' + 'y')\npy\n");
+    // In shell mode each new line starts as `$()`, the cursor inside, and Tab completes there.
+    keys(&mut p, &["\x18"]);
+    p.send("echo @(6 * 7)\r");
+    p.expect(":~]@•$(echo @(6 * 7))\n42\n");
+    p.send("ech\t");
+    p.expect(":~]@•$(echo )");
+    p.send("ok\r");
+    p.expect("ok\n");
+    // `$()` alone is an error, as in a script.
+    p.send("\r");
+    p.expect("SyntaxError: empty command");
+    // Also after Ctrl-C.
+    keys(&mut p, &["garbage", "\x03"]);
+    p.expect(":~]@•$()");
+    // Up recalls a line as it is: a Python one runs as Python.
+    keys(&mut p, &["\x1b[A", "\x1b[A", "\x1b[A", "\x1b[A"]);
+    p.expect(":~]@•print('p' + 'y')");
+    p.send("\r");
+    p.expect("py\n");
+    // Ctrl-X does nothing during Ctrl-R, and closes the completion menu.
+    keys(&mut p, &["\x12print"]);
+    p.send("\x18");
+    p.pause(100);
+    keys(&mut p, &["\x07", "echo still\r"]);
+    p.expect(":~]@•$(echo still)\nstill\n");
+    keys(&mut p, &["ls pa\t", "\x18", "\x18", "X"]);
+    p.expect(":~]@•$(ls pair_X)");
+    assert!(
+        !p.out.contains("NO RECORDS FOUND"),
+        "X went to the menu: {}",
+        p.out
+    );
+    // Back, and the next line starts empty.
+    keys(&mut p, &["\x18"]);
+    p.expect(":~]@ ls pair_X");
+    p.send("\x15print(3)\r");
+    p.expect(":~]@ print(3)\n3\n");
+    p.send("print(5)\r");
+    p.expect(":~]@ print(5)\n5\n");
+    // In a block, on the cursor's line, keeping its indentation. Enter then adds a line after it.
+    keys(&mut p, &["for i in 1, 2:\r", "echo @(i) ", "\x18"]);
+    p.expect(":~]@•for i in 1, 2:");
+    keys(&mut p, &["\r", "\r"]);
+    p.expect("1\n2\n");
+    // The first line too.
+    keys(&mut p, &["\x15\x0bfor i in [7]:\r", "$(i)\x1b[A", "\x18"]);
+    p.expect(":~]@ for i in [7]:");
+    keys(&mut p, &["\x18"]);
+    p.expect(":~]@•$(for i in [7]:)");
+    keys(&mut p, &["\x18", "\x1b[B\x05", "\x18", "\x18"]);
+    p.expect(":~]@ for i in [7]:");
+    keys(&mut p, &["\r", "print(i)\r", "\r"]);
+    p.expect("7\n");
+    // Ctrl-D and Ctrl-U work as on any line, `$()` being text like any other: Ctrl-D deletes the
+    // `)`, Ctrl-U the rest, and Ctrl-D exits.
+    keys(&mut p, &["\x18", "\x04", "\x15", "\x04"]);
     let home = p.home.clone();
     assert_eq!(p.exit_code(), 0);
     let history = std::fs::read_to_string(home.join(".prsh_history")).unwrap();
-    assert_eq!(history, "$(echo @(6 * 7))\nx = $(echo hi)\nx\n$(echo ok)\n");
+    assert_eq!(
+        history,
+        "'a' + $(echo b)\nprint('p' + 'y')\n$(echo @(6 * 7))\n$(echo ok)\n$()\nprint('p' + 'y')\n\
+         $(echo still)\nprint(3)\nprint(5)\nfor i in 1, 2:<\\n>    $(echo @(i))\n\
+         for i in [7]:<\\n>    i<\\n>    print(i)\n"
+    );
 }
 
 #[test]
@@ -562,6 +690,15 @@ fn custom_prompt() {
     p.send("\x1b");
     p.pause(100);
     p.send("\x15");
+    // In shell mode, a custom prompt's trailing space is the red dot too; without one, no dot.
+    p.send("\x18");
+    p.expect("»$()");
+    p.send("\x15\x0bsys.ps1 = 'PY> '\r");
+    p.expect("PY>•$()");
+    p.send("\x15\x0b");
+    p.pause(100);
+    p.send("\x18");
+    p.pause(100);
     p.line("del sys.ps1");
     p.expect(":~]@ ");
     p.line("exit()");

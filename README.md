@@ -25,14 +25,14 @@ prsh keeps bash's speed and minimalism, with Python for all the logic. The parsi
 launching and line editing are written in Rust. Python only runs your own code.
 
 ## Status
-Version 0.5.
+Version 0.6.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   commands, failures as exceptions.
 - [x] Scripts, `-c` and stdin, with tracebacks that show your own lines; `--check` and
   `--translate` for build checks and linters.
-- [x] The interactive shell: multi-line blocks, completion, history, Ctrl-R, Ctrl-Space and
-  Ctrl-X, job control (Ctrl-Z, `fg`, `bg`), terminal integration.
+- [x] The interactive shell: multi-line blocks, completion, history, Ctrl-R, shell mode, job
+  control (Ctrl-Z, `fg`, `bg`), terminal integration.
 - [x] A Nix package (`nix build`), tested in the Nix sandbox.
 - [x] Importing `.prsh` files as modules.
 - [x] Syntax highlighting in VS Code.
@@ -47,7 +47,7 @@ Version 0.5.
 - **NixOS:** add the flake as an input, pinned to a release, and its overlay. `pkgs.prsh` is then
   built with your system's nixpkgs:
   ```nix
-  inputs.prsh.url = "github:mike6942069420/prsh/v0.5.0";
+  inputs.prsh.url = "github:mike6942069420/prsh/v0.6.0";
   nixpkgs.overlays = [ inputs.prsh.overlays.default ];
   environment.systemPackages = [ pkgs.prsh ];
   ```
@@ -149,15 +149,22 @@ prsh -h, --help           # the usage; -V, --version prints the version
 - **History** is saved to `~/.prsh_history` after each command, one entry per line (newlines
   inside a block are written `<\n>`). The file is created readable only by you.
 - **Enter** runs what you typed, wherever the cursor is, as soon as it's complete, even a
-  one-line block like `for f in $ls.splitlines(): print(f)`. It adds a line instead (indented
-  automatically) when the input isn't finished: an open bracket or quote, a line ending with `:`,
-  or an indented line inside a block. An empty line runs the block, typed or recalled from
-  history. Pasted text is inserted as it is, and runs on Enter.
+  one-line block like `for f in $ls.splitlines(): print(f)`. It adds a line instead, after the
+  cursor's and indented automatically, when the input isn't finished: an open bracket or quote, a
+  line ending with `:`, or an indented line inside a block. An empty line runs the block, typed or
+  recalled from history. Pasted text is inserted as it is, and runs on Enter.
 - **Tab** completes commands, files (dotfiles included) and Python names. As in bash, a command
   or file gets a space after it once completed, a directory gets `/`, and a Python name nothing.
   With several choices it completes what they share and lists them, files colored like `ls` does
   (from `LS_COLORS`); the arrow keys move through the list, Enter takes one.
-- **Ctrl-Space** types `$(`; **Ctrl-X** types `)` at the end of the line and runs it, like Enter.
+- **Shell mode**, on at start, starts each new line as `$()` with the cursor inside, for a
+  command; the space that ends the prompt is then a red dot. **Ctrl-X** switches it, and the
+  cursor's line with it, trimmed (keeping its indentation in a block). A line that is one command
+  (`$(` and `)` around anything, or a `$` with no space after it outside brackets and quotes, like
+  `$ls.splitlines()`) stays as it is into shell mode, and comes out of its `$()` or `$` out of
+  it; any other line goes in `$()` into shell mode, and stays as it is out of it. So an empty
+  line gets `$()` and a bare `$()` goes. Otherwise the `$()` is text like any other (alone, it's
+  an error, as in a script).
 - **Ctrl-R** searches the history for the text you type. Ctrl-R again goes to older matches,
   Enter puts the match on the line (Enter again runs it, unlike bash), Ctrl-G or Esc cancels.
 - **The usual emacs-style keys work:** Ctrl-A/E, Home/End, Ctrl-Left/Right or Alt-B/F,

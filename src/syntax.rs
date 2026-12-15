@@ -68,6 +68,29 @@ pub fn parse(text: &str) -> Res<Pipeline> {
     Ok(Sc::new(text).shell(0, false)?.0)
 }
 
+/// When `src` is one command, its shell text and where that starts: `$(` and `)` around anything,
+/// or a `$` and no space after it outside brackets and quotes (`$ls`, `$ls.splitlines()`).
+pub fn command(src: &str) -> Option<(&str, usize)> {
+    if let Some(text) = src.strip_prefix("$(").and_then(|s| s.strip_suffix(')')) {
+        return Some((text, 2));
+    }
+    let word = src
+        .strip_prefix('$')
+        .filter(|w| !w.is_empty() && !w.starts_with(['(', '{']))?;
+    let (mut depth, mut quote) = (0, 0);
+    for c in word.bytes() {
+        match c {
+            _ if quote != 0 => quote = if c == quote { 0 } else { quote },
+            b'\'' | b'"' => quote = c,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b' ' | b'\t' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    Some((word, 1))
+}
+
 /// 1-based line and column of a byte position.
 pub fn line_col(src: &str, pos: usize) -> (usize, usize) {
     let before = &src[..pos.min(src.len())];
@@ -700,6 +723,35 @@ mod tests {
 
     fn tr(s: &str) -> String {
         translate(s).unwrap()
+    }
+
+    #[test]
+    fn whole_commands() {
+        for (src, text, start) in [
+            ("$(ls -l)", "ls -l", 2),
+            ("$()", "", 2),
+            ("$(a) + $(b)", "a) + $(b", 2),
+            ("$(for i in $()", "for i in $(", 2),
+            ("$ls", "ls", 1),
+            ("$ls.splitlines()", "ls.splitlines()", 1),
+            ("$ls.split(' ')[0]", "ls.split(' ')[0]", 1),
+            ("$ls.split(None, 1)", "ls.split(None, 1)", 1),
+            ("$ls.split(') ')", "ls.split(') ')", 1),
+        ] {
+            assert_eq!(command(src), Some((text, start)), "{src}");
+        }
+        for src in [
+            "",
+            "ls",
+            "$x + ${y}",
+            "${HOME}",
+            "$",
+            "$ ls",
+            "$(ls",
+            " $(ls)",
+        ] {
+            assert_eq!(command(src), None, "{src}");
+        }
     }
 
     #[test]

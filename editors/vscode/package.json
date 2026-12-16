@@ -2,7 +2,7 @@
   "name": "prsh",
   "displayName": "prsh",
   "description": "Syntax highlighting for prsh, a shell whose language is Python",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "publisher": "mike6942069420",
   "author": "mike6942069420",
   "license": "GPL-3.0-only",

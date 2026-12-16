@@ -51,7 +51,7 @@
               cp -r ${./editors/vscode} ext && chmod -R u+w ext && cd ext
               cp ${./LICENSE} LICENSE
               mkdir $out
-              HOME=$TMPDIR vsce package --allow-missing-repository --no-dependencies -o $out/
+              HOME=$TMPDIR vsce package --no-dependencies -o $out/
             '';
       };
     };

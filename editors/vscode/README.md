@@ -26,6 +26,7 @@ Error checking and completion: the Python extension doesn't analyse `.prsh` file
 `prsh --check` for syntax errors.
 
 ## Changelog
+- **0.1.6** (2026-12-16): links to the repository and its issues.
 - **0.1.5** (2026-12-16): this changelog.
 - **0.1.4** (2026-12-14): inside double quotes, only `@(expr)` is highlighted as a Python value,
   as prsh 0.3 reads it.

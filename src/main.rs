@@ -1,3 +1,4 @@
+mod complete;
 mod repl;
 mod run;
 mod syntax;
@@ -5,18 +6,60 @@ mod syntax;
 use pyo3::exceptions::{PyKeyboardInterrupt, PySyntaxError, PySystemExit};
 use pyo3::prelude::*;
 use std::ffi::OsString;
+use std::io::Write;
+use std::sync::atomic::Ordering;
 
-const USAGE: &str =
-    "usage: prsh                       interactive shell; without a terminal, runs stdin
-       prsh FILE [ARG...]         run a script: ${0} is FILE, ${1}... the ARGs
-       prsh - [ARG...]            run the script on stdin
-       prsh -c CODE [ARG...]      run CODE
-       prsh --check FILE...       check scripts without running them
-       prsh --translate FILE...   print the Python they become
-       prsh -h | --help, -V | --version";
+const USAGE: &str = "usage: prsh [-x] [-i] [--no-completions] [FILE | -c CODE | -] [ARG...]
+       prsh --check FILE...
+       prsh --translate FILE...
+
+With no FILE, -c or -, prsh starts the interactive shell, or runs the script on
+stdin if there is no terminal. ${0} is FILE (or -c, -) and ${1}... are the ARGs.
+
+  FILE                 run the script in FILE
+  -c CODE              run CODE
+  -                    run the script read from stdin
+  -x                   print each command to stderr before running it
+  -i                   after the script, start the interactive shell
+  --no-completions     don't load the programs' completion files for Tab
+  --check FILE...      check the scripts for syntax errors without running them
+  --translate FILE...  print the Python code the scripts are translated to
+  -h, --help           show this help
+  -V, --version        show the version";
+
+/// prsh's options, which Tab completes after `prsh`.
+const OPTIONS: [&str; 10] = [
+    "-x",
+    "-i",
+    "--no-completions",
+    "-c",
+    "--check",
+    "--translate",
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+];
 
 fn main() {
-    let args: Vec<OsString> = std::env::args_os().collect();
+    let mut args: Vec<OsString> = std::env::args_os().collect();
+    // Options come first: `-x` and `-i`, apart or together (`-xi`), and `--no-completions`.
+    let short =
+        |a: &str| a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| "xi".contains(c));
+    let n = args[1..]
+        .iter()
+        .map(|a| a.to_string_lossy())
+        .take_while(|a| short(a) || a == "--no-completions")
+        .count();
+    let options: Vec<String> = args
+        .drain(1..1 + n)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let has = |flag: char| options.iter().any(|o| short(o) && o.contains(flag));
+    let interactive = has('i');
+    run::TRACE.store(has('x'), Ordering::Relaxed);
+    let files = !options.iter().any(|o| o == "--no-completions");
+    complete::FILES.store(files, Ordering::Relaxed);
     let arg = |i: usize| args.get(i).map(|a| a.to_string_lossy());
     // `${0}` and the script's arguments, after the options.
     let argv = |name: &str, from: usize| {
@@ -28,17 +71,21 @@ fn main() {
         Some("-V" | "--version") => return println!("prsh {}", env!("CARGO_PKG_VERSION")),
         _ => {}
     }
+    // Interactive only when it can also draw on the terminal: `x = $prsh` reads a script.
+    let terminal = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    if interactive && !terminal {
+        std::process::exit(usage_error("-i needs a terminal"));
+    }
     init_python();
     let code = match arg(1).as_deref() {
-        // Interactive only when it can also draw on the terminal: `x = $prsh` reads a script.
-        None if unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 } => repl::run(),
+        None if terminal => repl::run(true),
         None | Some("-") => match Python::attach(|py| read_stdin(py).map_err(|e| report(py, e))) {
-            Ok(src) => run_script(&src, "<stdin>", argv("-", 2), ""),
+            Ok(src) => run_script(&src, "<stdin>", argv("-", 2), "", interactive),
             Err(Outcome::Interrupted) => exit(None),
             Err(Outcome::Exit(c) | Outcome::Error(c)) => c,
         },
         Some("-c") => match args.get(2).and_then(|c| c.to_str()) {
-            Some(src) => run_script(src, "<string>", argv("-c", 3), ""),
+            Some(src) => run_script(src, "<string>", argv("-c", 3), "", interactive),
             None => usage_error("-c needs CODE"),
         },
         Some(flag @ ("--check" | "--translate")) if args.len() > 2 => {
@@ -56,7 +103,13 @@ fn main() {
                         .parent()
                         .map(|d| d.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    run_script(&src, &abs.to_string_lossy(), args[1..].to_vec(), &dir)
+                    run_script(
+                        &src,
+                        &abs.to_string_lossy(),
+                        args[1..].to_vec(),
+                        &dir,
+                        interactive,
+                    )
                 }
                 Err(e) => fail(&format!("prsh: {}: {e}", path.to_string_lossy())),
             }
@@ -168,7 +221,11 @@ fn check(print: bool, files: &[OsString]) -> i32 {
                 }
             };
             match compile(py, &src, &name, false) {
-                Ok((python, _)) if print => print!("{python}"),
+                Ok((python, _)) if print => {
+                    if std::io::stdout().write_all(python.as_bytes()).is_err() {
+                        break; // its reader stopped reading: `prsh --translate s.prsh | head`
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => {
                     report(py, e);
@@ -191,7 +248,7 @@ pub fn exec(py: Python, src: &str, filename: &str, single: bool) -> PyResult<()>
 }
 
 /// Translates prsh code to Python and compiles it, without running it.
-fn compile<'py>(
+pub fn compile<'py>(
     py: Python<'py>,
     src: &str,
     filename: &str,
@@ -273,8 +330,16 @@ pub fn report(py: Python, err: PyErr) -> Outcome {
     Outcome::Error(code)
 }
 
-fn run_script(src: &str, filename: &str, argv: Vec<OsString>, path0: &str) -> i32 {
-    Python::attach(|py| {
+/// With `interactive` (`-i`), the interactive shell follows, whatever happened, in the script's
+/// namespace, without `~/.prshrc`.
+fn run_script(
+    src: &str,
+    filename: &str,
+    argv: Vec<OsString>,
+    path0: &str,
+    interactive: bool,
+) -> i32 {
+    let code = Python::attach(|py| {
         let result = set_argv(py, argv, path0).and_then(|_| {
             if filename != "<string>" && filename != "<stdin>" {
                 py.import("__main__")?.setattr("__file__", filename)?;
@@ -285,15 +350,17 @@ fn run_script(src: &str, filename: &str, argv: Vec<OsString>, path0: &str) -> i3
             Ok(()) => 0,
             Err(e) => match report(py, e) {
                 Outcome::Exit(c) | Outcome::Error(c) => c,
+                Outcome::Interrupted if interactive => 130,
                 Outcome::Interrupted => exit(None),
             },
         }
-    })
+    });
+    if interactive { repl::run(false) } else { code }
 }
 
 /// Runs Python's exit handlers and flushes its output before leaving. `None` is Ctrl-C: prsh then
 /// dies of SIGINT like the command it stopped, so a caller such as a bash loop stops too.
-fn exit(code: Option<i32>) -> ! {
+pub fn exit(code: Option<i32>) -> ! {
     Python::attach(|py| {
         if let Ok(atexit) = py.import("atexit") {
             let _ = atexit.call_method0("_run_exitfuncs");

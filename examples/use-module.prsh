@@ -1,0 +1,6 @@
+#!/usr/bin/env prsh
+# Uses the functions of countlib.prsh, a module written in prsh.
+import countlib
+
+print("/etc/passwd:", countlib.lines("/etc/passwd"), "lines,",
+      countlib.matches("^root:", "/etc/passwd", "/etc/group"), "about root")

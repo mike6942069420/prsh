@@ -1,0 +1,4 @@
+# nohup: the command it runs, completed as if typed alone.
+
+def complete(words):
+    return prsh_complete(words[1:])

@@ -1,0 +1,18 @@
+# docker: asks docker itself. Programs written with Go's cobra library (docker, gh, kubectl,
+# helm, podman, hugo...) complete their own command lines with a hidden command:
+# `docker __complete run --na` prints one word per line (a tab, then a description, may follow)
+# and last a line ":N", where N's bits say what to do. This file works for any of them: copy it
+# under the program's name.
+
+def complete(words):
+    try:
+        *lines, directive = $(@(words[0]) __complete @(words[1:])).splitlines()
+    except (ShellError, ValueError):  # it failed, or printed nothing
+        return []
+    flags = int(directive.lstrip(":") or 0)
+    if flags & 1:  # an error
+        return []
+    found = [line.split("\t")[0] for line in lines]
+    if found or flags & 4:  # 4: no files
+        return found
+    return None  # files

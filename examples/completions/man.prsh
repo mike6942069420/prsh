@@ -1,0 +1,29 @@
+# man: the pages installed, read from the folders `manpath` gives, or those of one section
+# (`man 5 `). The list is read at the first Tab, then kept until the shell ends: this file is
+# loaded once per session and its variables stay.
+import os, re
+
+PAGES = None  # {section: [names]}
+
+def pages():
+    global PAGES
+    if PAGES is None:
+        PAGES = {}
+        for folder in $manpath.split(":"):
+            for sub in os.listdir(folder) if os.path.isdir(folder) else []:
+                if sub.startswith("man") and os.path.isdir(os.path.join(folder, sub)):
+                    for f in os.listdir(os.path.join(folder, sub)):
+                        # ls.1.gz -> ls, in section 1
+                        if m := re.match(r"(.+)\.(\d\w*)(\.(gz|bz2|xz|zst|Z))?$", f):
+                            PAGES.setdefault(m[2][0], []).append(m[1])
+    return PAGES
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-k", "-f", "-a", "-w", "--apropos", "--whatis", "--all", "--where"]
+    section = words[1] if len(words) > 2 and words[1][:1].isdigit() else None
+    if len(words) == 2 and words[-1][:1].isdigit():
+        return sorted(pages())
+    if section:
+        return pages().get(section[0], [])
+    return [name for names in pages().values() for name in names]

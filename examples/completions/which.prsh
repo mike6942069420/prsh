@@ -1,0 +1,4 @@
+# which: command names. prsh_complete with a single word gives the commands that start with it.
+
+def complete(words):
+    return prsh_complete(words[-1:])

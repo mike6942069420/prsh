@@ -1,0 +1,53 @@
+#!/usr/bin/env prsh
+# A tour of the rules. It only reads: run it anywhere.
+
+# A command that is a statement on its own writes to the terminal.
+$(echo hello from ${USER})
+
+# When its value is used, a command gives its stdout, as a str without the final newline.
+kernel = $(uname -r)
+print("kernel:", kernel)
+
+# A command without arguments needs no brackets; a method call can follow it.
+print("in", $pwd, "with", len($ls.splitlines()), "entries")
+
+# Python values go in with @, each as exactly one argument, spaces and all...
+name = "a file with spaces.txt"
+$(echo @name)
+# ...except lists and tuples: one argument per element.
+words = ["one", "two", "three"]
+$(printf "%s\n" @words)
+# Any expression, with @(...); inside "...", @(...) works but a bare @ is text.
+$(echo @(len(words) * 2) words)
+$(echo "@(len(words)) words, mail me@example.com")
+
+# Commands inside commands: their output is one argument.
+$(echo today is $(date +%A))
+
+# Pipes, redirections, and a Python string as stdin.
+count = $(ls / | wc -l)
+print(int(count), "entries in /")
+text = "shout this"
+$(tr a-z A-Z <<< @text)
+$(sh -c 'echo to stdout; echo to stderr >&2' 2> /dev/null)
+
+# Environment variables: read, set, unset.
+${GREETING} = "hi"
+$(sh -c 'echo $GREETING from sh')
+${GREETING} = None
+print("GREETING is now", ${GREETING})
+
+# Loops, conditions and functions are Python's.
+for f in $(ls /etc).splitlines()[:3]:
+    print("/etc has", f)
+
+def lines(path):
+    return int($(wc -l < @path))
+
+print("/etc/passwd has", lines("/etc/passwd"), "lines")
+
+# A failed command raises ShellError.
+try:
+    $(false)
+except ShellError as e:
+    print("false failed with code", e.code)

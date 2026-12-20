@@ -1,5 +1,5 @@
 {
-  description = "prsh, a shell whose language is Python";
+  description = "prsh: Python as your shell";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

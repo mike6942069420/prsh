@@ -1,0 +1,23 @@
+# journalctl: units after -u (the user's with --user, or after --user-unit), and its options.
+
+OPTIONS = ["-b", "-e", "-f", "-k", "-n", "-p", "-r", "-u", "-x", "--boot", "--follow", "--since=",
+           "--until=", "--unit=", "--user", "--user-unit=", "--grep=", "--output=",
+           "--no-pager", "--reverse", "--list-boots", "--disk-usage"]
+
+def units(user):
+    try:
+        out = $(systemctl @(["--user"] if user else []) list-unit-files --no-legend --plain)
+    except ShellError:
+        return []
+    return [line.split()[0] for line in out.splitlines() if line]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-u", "--unit", "--user-unit"):
+        return units(before == "--user-unit" or "--user" in words)
+    for option in ("--unit=", "--user-unit="):  # the unit in the same word
+        if typed.startswith(option):
+            return [option + u for u in units(option == "--user-unit=" or "--user" in words)]
+    if before in ("-b", "--boot", "-n", "-p", "-o", "--output", "--since", "--until", "-g"):
+        return []  # a value prsh can't guess
+    return OPTIONS

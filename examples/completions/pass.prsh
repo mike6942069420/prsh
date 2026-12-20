@@ -1,0 +1,20 @@
+# pass, the password manager: its commands, then the passwords in the store. A folder ends
+# with /, so Tab adds no space after it and goes on into it.
+import os
+
+COMMANDS = ["show", "ls", "find", "grep", "insert", "edit", "generate", "rm", "mv", "cp", "git",
+            "otp", "init", "help", "version"]
+
+def complete(words):
+    if len(words) == 2 and not words[1].startswith(("-", ".")) and "/" not in words[1]:
+        found = COMMANDS
+    else:
+        found = []
+    store = os.environ.get("PASSWORD_STORE_DIR") or os.path.expanduser("~/.password-store")
+    for root, dirs, files in os.walk(store):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        here = os.path.relpath(root, store)
+        prefix = "" if here == "." else here + "/"
+        found += [prefix + d + "/" for d in dirs]
+        found += [prefix + f[:-4] for f in files if f.endswith(".gpg")]
+    return found

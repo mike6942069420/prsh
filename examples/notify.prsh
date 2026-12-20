@@ -1,0 +1,18 @@
+#!/usr/bin/env prsh
+# Runs a command, then tells the desktop how it went and how long it took.
+#   ./notify.prsh cargo build --release
+import sys, time
+
+command = sys.argv[1:]
+start = time.monotonic()
+try:
+    $(@command)
+    title, code = "done", 0
+except ShellError as e:
+    title, code = f"failed ({e.code})", e.code
+except KeyboardInterrupt:
+    title, code = "interrupted", 130
+
+took = time.monotonic() - start
+$(notify-send @title @(f"{' '.join(command)}\n{took:.1f}s"))
+sys.exit(code)

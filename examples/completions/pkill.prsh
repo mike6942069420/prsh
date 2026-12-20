@@ -1,0 +1,17 @@
+# pkill: signal names after -, otherwise the names of the running programs, read from /proc
+# (at most 15 characters: the names pkill matches).
+# pgrep.prsh is nearly the same.
+import os, signal
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-" + s.name[3:] for s in signal.Signals] + ["-f", "-x", "-u", "-n", "-o"]
+    if words[-2] == "-u":
+        return [line.split(":")[0] for line in open("/etc/passwd")]
+    names = []
+    for p in os.listdir("/proc"):
+        try:
+            names.append(open(f"/proc/{p}/comm").read().strip())
+        except OSError:  # not a process, or it has ended
+            pass
+    return names

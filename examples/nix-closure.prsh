@@ -1,0 +1,11 @@
+#!/usr/bin/env prsh
+# The biggest store paths a Nix package or path depends on (default: the running system).
+#   ./nix-closure.prsh nixpkgs#firefox
+target = ${1} or "/run/current-system"
+sizes = sorted(((int(size), path) for path, size in
+                (line.split() for line in $(nix path-info --recursive --size @target).splitlines())),
+               reverse=True)
+
+print(f"{len(sizes)} paths, {sum(s for s, _ in sizes) / 2**30:.2f} GiB in all")
+for size, path in sizes[:20]:
+    print(f"{size / 2**20:9.1f} MiB  {path.split('-', 1)[1]}")

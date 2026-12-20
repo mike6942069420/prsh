@@ -16,29 +16,55 @@ struct Pty {
 }
 
 impl Pty {
-    /// Starts the shell in a fresh directory, which is also `HOME`, holding `files`.
+    /// Starts the shell in a fresh directory, which is also `HOME`, holding `files`, and waits for
+    /// its first prompt.
     fn start(name: &str, files: &[(&str, &str)]) -> Pty {
+        let mut p = Pty::spawn(name, files, &[]);
+        p.ready();
+        p
+    }
+
+    /// Starts prsh with `args` in a fresh directory, which is also `HOME`, holding `files`.
+    fn spawn(name: &str, files: &[(&str, &str)], args: &[&str]) -> Pty {
         let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join("interactive")
             .join(name);
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         for (file, text) in files {
-            std::fs::write(home.join(file), text).unwrap();
+            let path = home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
         // Everything the child needs is prepared before fork.
         let bin = CString::new(env!("CARGO_BIN_EXE_prsh")).unwrap();
         let dir = CString::new(home.to_str().unwrap()).unwrap();
+        let skip = [
+            "HOME",
+            "USER",
+            "TERM",
+            "PATH",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_DIRS",
+        ];
         let mut env: Vec<CString> = std::env::vars()
-            .filter(|(k, _)| !["HOME", "USER", "TERM"].contains(&k.as_str()))
+            .filter(|(k, _)| !skip.contains(&k.as_str()))
             .map(|(k, v)| CString::new(format!("{k}={v}")).unwrap())
             .collect();
         env.push(CString::new(format!("HOME={}", home.display())).unwrap());
+        // Completion files: `~/.config`, then `~/share` (never the relative `rel`), not the
+        // system's. Commands: `~/bin` first.
+        env.push(CString::new(format!("XDG_DATA_DIRS=rel:{}/share", home.display())).unwrap());
+        let path = std::env::var("PATH").unwrap_or_default();
+        env.push(CString::new(format!("PATH={}/bin:{path}", home.display())).unwrap());
         env.push(CString::new("USER=tester").unwrap());
         env.push(CString::new("TERM=xterm").unwrap());
         let mut envp: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).collect();
         envp.push(std::ptr::null());
-        let argv = [bin.as_ptr(), std::ptr::null()];
+        let args: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let mut argv = vec![bin.as_ptr()];
+        argv.extend(args.iter().map(|a| a.as_ptr()));
+        argv.push(std::ptr::null());
         let mut fd = 0;
         let pid = unsafe {
             libc::forkpty(
@@ -56,21 +82,24 @@ impl Pty {
                 libc::_exit(127);
             }
         }
-        let mut p = Pty {
+        Pty {
             fd,
             pid,
             out: String::new(),
             seen: 0,
             raw: String::new(),
             home,
-        };
-        p.expect("[tester@"); // the prompt: [user@host:dir]@
+        }
+    }
+
+    /// Waits for the first prompt, and leaves shell mode.
+    fn ready(&mut self) {
+        self.expect("[tester@"); // the prompt: [user@host:dir]@
         // It starts in shell mode; Ctrl-X on the bare `$()` leaves it and clears the line.
-        p.expect(":~]@•$()");
-        p.send("\x18");
-        p.expect(":~]@ ");
-        p.pause(100);
-        p
+        self.expect(":~]@•$()");
+        self.send("\x18");
+        self.expect(":~]@ ");
+        self.pause(100);
     }
 
     fn read_for(&mut self, d: Duration) {
@@ -377,7 +406,9 @@ fn completion() {
     p.expect("~/my\\ dir/");
     p.send("\x15");
     // A file picked from the menu, or typed in quotes, is followed by a space too.
-    for keys in ["$(echo pa\t", "\x1b[C", "\r", "X"] {
+    p.send("$(echo pa\t");
+    p.expect("pair_1");
+    for keys in ["\x1b[C", "\r", "X"] {
         p.send(keys);
         p.pause(100);
     }
@@ -404,6 +435,36 @@ fn completion() {
     p.send("import time\r");
     p.send("time.sle\t(0)\r");
     p.expect("time.sleep(0)\n");
+    // `@name` in a command: a Python name, then a space like any word, also as the command.
+    p.send("unique_value, unique_cmd = 'got it', ['echo', 'listed']\r");
+    p.send("$(echo @unique_v\t");
+    p.expect("$(echo @unique_value ");
+    p.send(")\r");
+    p.expect("got it\n");
+    p.send("$(@unique_c\t");
+    p.expect("$(@unique_cmd ");
+    p.send(")\r");
+    p.expect("listed\n");
+    // Only a name: `@x.up` is x's value, then the text `.up`.
+    p.send("$(echo @unique_value.up\tX)\r");
+    p.expect("got it.upX\n");
+    // A bare `@`: the session's own names, not those starting with `_`, nor builtins.
+    p.send("_hidden_value = 1\r");
+    p.send("$(echo @");
+    p.expect("$(echo @");
+    let mark = p.out.len();
+    p.send("\t");
+    p.expect("unique_value");
+    let menu = &p.out[mark..];
+    assert!(
+        menu.contains("unique_cmd") && menu.contains("osp"),
+        "{menu}"
+    );
+    assert!(
+        !menu.contains("_hidden") && !menu.contains("print"),
+        "{menu}"
+    );
+    p.send("\x15");
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
 }
@@ -529,6 +590,334 @@ fn blocks_and_paste() {
             .starts_with("for i in range(2):<\\n>    if i:<\\n>        print('in' + 'ner', i)\n"),
         "{history}"
     );
+}
+
+#[test]
+fn interactive_after_a_script() {
+    // `-i`: the script runs, then the shell, whatever happened (here Ctrl-C), with the script's
+    // names and arguments, what it printed shown, and without `~/.prshrc`. `-x` goes on.
+    let script = "import os, sys, time\nx = 6 * 7\n$(true &)\n$(echo from script)\nprint('no new' + 'line', end='')\ntime.sleep(10)\n";
+    let mut p = Pty::spawn(
+        "after_script",
+        &[(".prshrc", "print('rc' + 'ran')\n"), ("s.prsh", script)],
+        &["-xi", "s.prsh", "arg"],
+    );
+    p.expect("+ echo from script\nfrom script\n");
+    p.pause(200);
+    p.send("\x03");
+    p.expect("no newline");
+    p.ready();
+    assert!(!p.out.contains("rcran"), "{}", p.out);
+    // The script's background command was collected at the prompt: no child is left.
+    p.send("os.waitpid(-1, os.WNOHANG)\r");
+    p.expect("ChildProcessError");
+    p.send("print(x, sys.argv)\r");
+    p.expect("42 ['s.prsh', 'arg']\n");
+    p.send("$(echo typed)\r");
+    p.expect("+ echo typed\ntyped\n");
+    // Its exit code is the shell's.
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+#[test]
+fn program_completions() {
+    let tool = r#"
+def complete(words):
+    with open('words.txt', 'w') as f:      # what it was given, for the test
+        f.write(repr(words))
+    if words[-1].startswith('-'):
+        return ['--verbose', '--level=', '--verbose']
+    if len(words) == 2:
+        return iter(['start', 'stop', 'my branch', 'status'])
+    if words[1] == 'run':
+        return $(printf 'job-a\njob-b').splitlines()
+"#;
+    let share = |name: &str| format!("share/prsh/completions/{name}.prsh");
+    let complete = |body: &str| format!("def complete(words):\n    {body}\n");
+    let files = [
+        (
+            ".config/prsh/completions/tool.prsh".to_string(),
+            tool.to_string(),
+        ),
+        (share("tool"), complete("return ['FROM' + 'SHARE']")),
+        (share("other"), complete("return ['shared-one']")),
+        (
+            "rel/prsh/completions/evil.prsh".into(),
+            complete("return ['EV' + 'IL']"),
+        ),
+        (share("broken"), complete("raise ValueError('bro' + 'ken')")),
+        (share("nofunc"), "x = 1\n".into()),
+        (share("sudo"), complete("return prsh_complete(words[1:])")),
+        (
+            share("quiet"),
+            complete("return [$(cat) + 'stdin-was-empty']"),
+        ),
+        (
+            share("noisy"),
+            complete("$(sh -c 'printf %s%s NO ISE >&2; exit 3')"),
+        ),
+        (share("slow"), complete("$(sleep 30)")),
+        (share("spin"), complete("while True: pass")),
+        (
+            share("slowload"),
+            "import os\nif not os.path.exists('loaded-once'):\n    open('loaded-once', 'w').close()\n    \
+             $(sleep 30)\n"
+                .to_string()
+                + &complete("return ['load' + 'ed']"),
+        ),
+        (share("loop"), complete("return prsh_complete(words)")),
+        ("stuff.txt".into(), String::new()),
+        ("afile".into(), String::new()),
+        ("adir/x".into(), String::new()),
+        ("bin/prshtesttool".into(), String::new()),
+    ];
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(f, t)| (f.as_str(), t.as_str()))
+        .collect();
+    let mut p = Pty::spawn("program_completions", &files, &["-x"]);
+    let home = p.home.clone();
+    let bin = home.join("bin/prshtesttool");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.ready();
+    // What the completion file was last given: waits (at most 5 s) until it is `expected`.
+    let words = |p: &mut Pty, expected: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let got = std::fs::read_to_string(home.join("words.txt")).unwrap_or_default();
+            if got == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "words: {got}, not {expected}"
+            );
+            p.pause(20);
+        }
+    };
+    let clear = "\x15\x0b";
+    // The command's completion file gets the words up to the cursor, unquoted; its candidates
+    // (any iterable) are filtered by the word typed, escaped, and followed by a space.
+    p.send("$(tool my\t");
+    p.expect(":~]@ $(tool my\\ branch ");
+    words(&mut p, "['tool', 'my']");
+    p.send("x\t");
+    words(&mut p, "['tool', 'my branch', 'x']");
+    p.send(&format!("{clear}$(tool \"my b\t"));
+    words(&mut p, "['tool', 'my b']");
+    p.expect(":~]@ $(tool my\\ branch ");
+    // Sorted without duplicates: one candidate left, taken at once; none after `=`.
+    p.send(&format!("{clear}$(tool --v\t"));
+    p.expect(":~]@ $(tool --verbose ");
+    p.send("--l\t");
+    p.expect("--verbose --level=");
+    p.send("3");
+    p.expect("--verbose --level=3");
+    // It can run commands, which leave the terminal as it is: the keys that follow still work.
+    p.send(&format!("{clear}$(tool run j\t"));
+    p.expect(":~]@ $(tool run job-");
+    p.send("b\t");
+    p.expect(":~]@ $(tool run job-b ");
+    // Words as written, without redirections; a redirection's file is completed as a file.
+    p.send(&format!("{clear}$(tool > stu\t"));
+    p.expect(":~]@ $(tool > stuff.txt ");
+    p.send("--v\t");
+    p.expect(":~]@ $(tool > stuff.txt --verbose ");
+    words(&mut p, "['tool', '--v']");
+    p.send(&format!("{clear}$(tool 'a b' @x $(echo c) d\\ e 2>&1 f\t"));
+    words(&mut p, "['tool', 'a b', '@x', '$(echo c)', 'd e', 'f']");
+    // Looked up in ~/.config first, then in each absolute folder of XDG_DATA_DIRS.
+    p.send(&format!("{clear}$(other s\t"));
+    p.expect(":~]@ $(other shared-one ");
+    p.send(&format!("{clear}$(tool FR\t"));
+    p.send(&format!("{clear}$(evil E\t"));
+    p.pause(300);
+    // An error shows its traceback once, above the line, and files are completed instead.
+    p.send(&format!("{clear}$(broken stu\t"));
+    p.expect("ValueError: broken");
+    p.expect(":~]@ $(broken stuff.txt ");
+    p.send(&format!("{clear}$(broken stu\t"));
+    p.expect(":~]@ $(broken stuff.txt ");
+    p.send(&format!("{clear}$(nofunc \t"));
+    p.expect("nofunc.prsh defines no complete(words)");
+    // Its commands read nothing from the terminal and print no errors on it.
+    p.send(&format!("{clear}$(quiet \t"));
+    p.expect(":~]@ $(quiet stdin-was-empty ");
+    // Ctrl-C stops a command or a loop that takes too long, without a traceback, and isn't left
+    // pending for the next command.
+    // Ctrl-\ stays a key: it doesn't kill its command (Ctrl-Z: `ctrl_z_in_a_completion`).
+    for slow in ["slow", "spin", "slowload"] {
+        p.send(&format!("{clear}$({slow} \t"));
+        p.pause(300);
+        p.send("\x1c");
+        p.pause(300);
+        p.send("\x03");
+        p.expect("NO RECORDS FOUND");
+        // While the menu is open each key runs the file again: Esc closes it.
+        p.send("\x1b");
+        p.pause(100);
+        p.send("X");
+        p.expect(&format!(":~]@ $({slow} X"));
+    }
+    p.send(&format!("{clear}print('after' + ' ctrl-c')\r"));
+    p.expect("after ctrl-c");
+    // Stopped while it loaded, the file is loaded again at the next Tab.
+    p.send(&format!("{clear}$(slowload \t"));
+    p.expect(":~]@ $(slowload loaded ");
+    // A file completing itself through prsh_complete ends in a RecursionError, shown once; Tab
+    // then completes files.
+    p.send(&format!("{clear}$(loop stu\t"));
+    p.expect(":~]@ $(loop stuff.txt ");
+    p.send(&format!("{clear}$(noisy \t"));
+    p.expect("exited with status 3");
+    // prsh_complete completes a command line of its own, as Tab would.
+    p.send(&format!("{clear}$(sudo tool my\t"));
+    p.expect(":~]@ $(sudo tool my\\ branch ");
+    p.send(&format!("{clear}$(sudo prshtestt\t"));
+    p.expect(":~]@ $(sudo prshtesttool ");
+    // prsh's own commands: cd takes folders, fg and bg job numbers, prsh its options.
+    p.send(&format!("{clear}$(cd a\t"));
+    p.expect(":~]@ $(cd adir/");
+    p.send(&format!("{clear}$(sleep 30 &)\r"));
+    p.expect("[1] ");
+    p.send("$(fg \t");
+    p.expect(":~]@ $(fg 1 ");
+    p.send(&format!("{clear}$(prsh --no\t"));
+    p.expect(":~]@ $(prsh --no-completions ");
+    // prsh_complete only exists in completion files.
+    p.send(&format!("{clear}prsh_complete\r"));
+    p.expect("NameError: name 'prsh_complete' is not defined");
+    let out = p.out.clone();
+    assert_eq!(out.matches("ValueError: broken").count(), 1, "{out}");
+    assert_eq!(out.matches("RecursionError").count(), 1, "{out}");
+    for absent in [
+        "FROMSHARE",
+        "EVIL",
+        "NOISE",
+        "+ printf",
+        "+ sh",
+        "+ cat",
+        "KeyboardInterrupt",
+        "killed by signal",
+    ] {
+        assert!(!out.contains(absent), "{absent} in:\n{out}");
+    }
+    p.send("\x04");
+    p.exit_code();
+
+    // --no-completions: no completion file, prsh's own commands still.
+    let mut p = Pty::spawn("no_completions", &files, &["--no-completions"]);
+    p.ready();
+    p.send("$(tool st\t");
+    p.expect(":~]@ $(tool stuff.txt ");
+    p.send(&format!("{clear}$(cd a\t"));
+    p.expect(":~]@ $(cd adir/");
+    p.send(clear);
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+/// Ctrl-Z while a completion file's command runs stays a key: it doesn't stop the command, which
+/// would hang the shell. Checked in a prsh started from prsh: a terminal's first shell is alone in
+/// its session, where the kernel drops Ctrl-Z anyway.
+#[test]
+fn ctrl_z_in_a_completion() {
+    let mut p = Pty::start(
+        "ctrl_z_completion",
+        &[(
+            "share/prsh/completions/slow.prsh",
+            "def complete(words):\n    $(sleep 30)\n",
+        )],
+    );
+    p.line(&format!("$({})", env!("CARGO_BIN_EXE_prsh")));
+    p.expect(":~]@•$()");
+    p.send("slow \t");
+    p.pause(300);
+    p.send("\x1a");
+    p.pause(300);
+    p.send("\x03");
+    p.expect("NO RECORDS FOUND");
+    p.send("\x1b");
+    p.pause(100);
+    // No command was left stopped or unfinished.
+    p.send("\x15\x0b__import__('os').waitpid(-1, __import__('os').WUNTRACED | 1)\r");
+    p.expect("ChildProcessError");
+    p.send("\x15\x0bexit()\r");
+    p.expect(":~]@ ");
+    p.line("print('outer' + ' back')");
+    p.expect("outer back");
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+/// `exit()` in `~/.prshrc` runs Python's exit handlers and shows what was printed, like any exit.
+#[test]
+fn exit_in_prshrc() {
+    let rc = "import atexit\natexit.register(lambda: print('bye' + ' from atexit'))\n\
+              print('par' + 'tial', end='')\nexit(3)\n";
+    let mut p = Pty::spawn("exit_in_prshrc", &[(".prshrc", rc)], &[]);
+    p.expect("partial");
+    p.expect("bye from atexit");
+    assert_eq!(p.exit_code(), 3);
+}
+
+/// Without a HOME, or with a relative one, no `.prshrc` and a history in memory only: never the
+/// current folder's.
+#[test]
+fn no_home() {
+    let mut p = Pty::start(
+        "no_home",
+        &[("sub/.prshrc", "print('RAN' + ' FROM CWD')\n")],
+    );
+    p.line("$(cd sub)");
+    for env in ["-u HOME", "HOME=."] {
+        p.line(&format!("$(env {env} {})", env!("CARGO_BIN_EXE_prsh")));
+        p.expect(":sub]@•$()");
+        p.send("echo child' 'here\r");
+        p.expect("child here");
+        p.expect(":sub]@•$()");
+        // Up recalls it.
+        p.send("\x1b[A");
+        p.expect("$(echo child' 'here)");
+        p.send("\r");
+        p.expect("child here");
+        p.expect(":sub]@•$()");
+        p.host("\x18");
+        p.send("\x04");
+        // The child's prompt, then the outer shell's, which looks the same.
+        p.expect(":sub]@ ");
+        p.expect(":sub]@ ");
+        p.line("print('outer' + ' back')");
+        p.expect("outer back");
+    }
+    let home = p.home.clone();
+    assert!(!p.out.contains("RAN FROM CWD"), "{}", p.out);
+    assert!(!home.join("sub/.prsh_history").exists());
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+/// A change to LS_COLORS shows at the next Tab.
+#[test]
+fn ls_colors_changes() {
+    let mut p = Pty::start("ls_colors", &[("d1/x", ""), ("d2/x", "")]);
+    for color in ["35", "32"] {
+        p.line(&format!("${{LS_COLORS}} = 'di=01;{color}'"));
+        let mark = p.raw.len();
+        p.send("$(ls d\t");
+        // The menu draws the typed prefix apart: `d` then `2/`, d1 being the selected one.
+        p.expect("d2/");
+        p.pause(200);
+        assert!(
+            p.raw[mark..].contains(&format!("\x1b[1;{color}m2/")),
+            "{color}: {:?}",
+            &p.raw[mark..]
+        );
+        p.send("\x15\x0b");
+    }
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
 }
 
 #[test]

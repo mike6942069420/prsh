@@ -1,0 +1,18 @@
+#!/usr/bin/env prsh
+# The biggest folders and files directly under a folder (default: here), with a bar each.
+import os
+
+folder = ${1} or "."
+entries = [os.path.join(folder, e) for e in os.listdir(folder)]
+if not entries:
+    raise SystemExit("empty folder")
+
+sizes = []
+for line in $(du -sk @entries 2> /dev/null).splitlines():
+    kib, path = line.split("\t", 1)
+    sizes.append((int(kib), path))
+sizes.sort(reverse=True)
+
+total = sum(k for k, _ in sizes) or 1
+for kib, path in sizes[:15]:
+    print(f"{kib / 1024:9.1f} MiB  {'█' * round(30 * kib / total):<30}  {os.path.basename(path)}")

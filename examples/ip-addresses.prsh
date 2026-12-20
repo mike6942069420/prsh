@@ -1,0 +1,8 @@
+#!/usr/bin/env prsh
+# The network interfaces and their addresses, from the JSON `ip -j` prints.
+import json
+
+for link in json.loads($(ip -j address)):
+    state = link.get("operstate", "?")
+    addresses = [f"{a['local']}/{a['prefixlen']}" for a in link.get("addr_info", [])]
+    print(f"{link['ifname']:<16} {state:<8} {' '.join(addresses) or '-'}")

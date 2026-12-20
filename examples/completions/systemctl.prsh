@@ -1,0 +1,31 @@
+# systemctl: its commands, then units (the user's with --user), then options after -.
+
+COMMANDS = """
+    start stop restart reload try-restart reload-or-restart status show cat edit enable disable
+    reenable is-active is-enabled is-failed mask unmask kill reset-failed list-units
+    list-unit-files list-timers list-sockets list-dependencies daemon-reload daemon-reexec
+    poweroff reboot suspend hibernate halt
+""".split()
+OPTIONS = ["--user", "--system", "--all", "--now", "--failed", "--no-pager", "--quiet",
+           "--type=", "--state=", "--lines=", "--output="]
+
+def units(words):
+    scope = ["--user"] if "--user" in words else []
+    found = []
+    for what in ("list-unit-files", "list-units"):
+        try:
+            found += [line.split()[0] for line in
+                      $(systemctl @scope @what --all --no-legend --plain).splitlines() if line]
+        except ShellError:
+            pass
+    return found
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return OPTIONS
+    command = [w for w in words[1:-1] if not w.startswith("-")]
+    if not command:
+        return COMMANDS
+    if command[0].startswith("list-") or command[0] in ("daemon-reload", "daemon-reexec"):
+        return []
+    return units(words)

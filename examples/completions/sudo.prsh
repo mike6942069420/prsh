@@ -1,0 +1,10 @@
+# sudo: users after -u, otherwise the command it runs is completed as if typed alone:
+# prsh_complete(words) completes a command line as Tab would, its own completion file included.
+
+def complete(words):
+    rest = words[1:]
+    while len(rest) > 1 and rest[0].startswith("-"):  # sudo's options, and their values
+        rest = rest[2:] if rest[0] in ("-u", "-g", "-C", "-D", "-h", "-p", "-U") else rest[1:]
+    if words[-2] == "-u":
+        return [line.split(":")[0] for line in open("/etc/passwd")]
+    return prsh_complete(rest) if rest else []

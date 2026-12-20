@@ -1,12 +1,12 @@
 //! The interactive shell: prompt, history, multi-line input, completion, terminal integration.
 
-use crate::{Outcome, exec, report, run, set_argv, syntax};
-use lscolors::LsColors;
+use crate::{Outcome, complete, exec, report, run, set_argv, syntax};
 use pyo3::prelude::*;
 use reedline::{
-    Color, ColumnarMenu, Completer, EditCommand, Emacs, FileBackedHistory, KeyCode, KeyModifiers,
-    MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline,
-    ReedlineEvent, ReedlineMenu, Signal, Span, Suggestion, default_emacs_keybindings,
+    Color, ColumnarMenu, EditCommand, Emacs, ExternalPrinter, FileBackedHistory, KeyCode,
+    KeyModifiers, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch,
+    PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, Signal,
+    default_emacs_keybindings,
 };
 use std::borrow::Cow;
 use std::io::Write;
@@ -14,30 +14,45 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-pub fn run() -> i32 {
+/// `rc`: sets `sys.argv` and runs `~/.prshrc` first; without it (`-i`), a script just did.
+pub fn run(rc: bool) -> i32 {
     run::init_job_control();
+    // Without a HOME, no `.prshrc` and a history in memory only: a relative path would be the
+    // current folder's, which may come with what is being worked on.
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .unwrap_or_default();
+        .filter(|h| h.is_absolute());
     Python::attach(|py| {
+        run::flush_python(py); // what a script (`-i`) printed without a newline
+        if !rc {
+            return;
+        }
         let _ = set_argv(py, vec!["prsh".into()], "");
-        let rc = home.join(".prshrc");
+        let Some(rc) = home.as_ref().map(|h| h.join(".prshrc")) else {
+            return;
+        };
         if let Ok(src) = std::fs::read_to_string(&rc)
             && let Err(e) = exec(py, &src, &rc.to_string_lossy(), false)
             && let Outcome::Exit(code) = report(py, e)
         {
-            std::process::exit(code);
+            crate::exit(Some(code));
         }
     });
 
-    // Created readable only by the user, like bash's: commands can hold secrets.
-    let file = home.join(".prsh_history");
-    let _ = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(&file);
-    let history = match FileBackedHistory::with_file(10_000, file) {
+    let history = match &home {
+        Some(home) => {
+            // Created readable only by the user, like bash's: commands can hold secrets.
+            let file = home.join(".prsh_history");
+            let _ = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(&file);
+            FileBackedHistory::with_file(10_000, file)
+        }
+        None => FileBackedHistory::new(10_000),
+    };
+    let history = match history {
         Ok(h) => h,
         Err(e) => {
             eprintln!("prsh: {e}");
@@ -74,10 +89,16 @@ pub fn run() -> i32 {
             ReedlineEvent::ExecuteHostCommand("mode".into()),
         ]),
     );
+    // Errors of completion files are printed above the line being edited. They are sent while a
+    // key is handled, and reedline prints them right after it, so it needn't wake up to look.
+    let errors = ExternalPrinter::default();
+    let _ = complete::ERRORS.set(errors.sender());
     let mut rl = Reedline::create()
         .use_bracketed_paste(true)
         .with_history(Box::new(history))
-        .with_completer(Box::new(Shell))
+        .with_external_printer(errors)
+        .with_poll_interval(std::time::Duration::from_secs(3600))
+        .with_completer(Box::new(complete::Shell))
         .with_quick_completions(true)
         .with_partial_completions(true)
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
@@ -292,8 +313,6 @@ fn terminal_marks(host: &str, dir: &str) {
     osc(&format!("2;prsh {dir}"));
 }
 
-struct Shell;
-
 /// Whether Enter should add a line rather than run: an open bracket or quote, a line ending with
 /// `:`, or an indented line of a block (an empty line ends the block).
 fn unfinished(input: &str) -> bool {
@@ -324,345 +343,4 @@ fn unfinished(input: &str) -> bool {
         PyResult::Ok(r.is_ok_and(|r| r.is_none()))
     })
     .unwrap_or(false)
-}
-
-enum Ctx {
-    /// Inside a string or comment: nothing to complete.
-    Nothing,
-    Python,
-    /// First word of a command, starting at this position.
-    Command(usize),
-    /// Another word of a command, starting at this position.
-    Argument(usize),
-}
-
-enum Frame {
-    Py,
-    Sh {
-        first: bool,
-        in_word: bool,
-        start: usize,
-    },
-}
-
-/// Finds out what the text before the cursor is in the middle of.
-fn context(s: &str) -> Ctx {
-    let b = s.as_bytes();
-    let mut stack = vec![Frame::Py];
-    let mut quote = None;
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        let next = b.get(i + 1).copied();
-        if let Some(q) = quote {
-            if c == b'\\' {
-                i += 1;
-            } else if c == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        let top = stack.len() - 1;
-        match &mut stack[top] {
-            Frame::Py => match c {
-                b'#' => return Ctx::Nothing,
-                b'\'' | b'"' => quote = Some(c),
-                b'$' if next == Some(b'(') => {
-                    stack.push(Frame::Sh {
-                        first: true,
-                        in_word: false,
-                        start: i + 2,
-                    });
-                    i += 1;
-                }
-                b'$' if next != Some(b'{') => {
-                    if !b[i + 1..].iter().any(|&c| syntax::ends_py_word(c)) {
-                        return Ctx::Command(i + 1);
-                    }
-                }
-                b'(' | b'[' | b'{' => stack.push(Frame::Py),
-                b')' | b']' | b'}' if top > 0 => {
-                    stack.pop();
-                }
-                _ => {}
-            },
-            Frame::Sh {
-                first,
-                in_word,
-                start,
-            } => match c {
-                b' ' | b'\t' | b'\n' | b'<' | b'>' => {
-                    if *in_word || c == b'<' || c == b'>' {
-                        *first = false;
-                    }
-                    *in_word = false;
-                }
-                b'|' => {
-                    *first = true;
-                    *in_word = false;
-                }
-                b')' => {
-                    stack.pop();
-                }
-                b'@' if next == Some(b'(') && !*in_word => {
-                    *in_word = true;
-                    stack.push(Frame::Py);
-                    i += 1;
-                }
-                b'$' if next == Some(b'(') => {
-                    *in_word = true;
-                    stack.push(Frame::Sh {
-                        first: true,
-                        in_word: false,
-                        start: i + 2,
-                    });
-                    i += 1;
-                }
-                b'\\' | b'\'' | b'"' => {
-                    if !*in_word {
-                        *in_word = true;
-                        *start = i;
-                    }
-                    if c == b'\\' {
-                        i += 1;
-                    } else {
-                        quote = Some(c);
-                    }
-                }
-                _ => {
-                    if !*in_word {
-                        *in_word = true;
-                        *start = i;
-                    }
-                }
-            },
-        }
-        i += 1;
-    }
-    match stack.last() {
-        Some(Frame::Sh {
-            first,
-            in_word,
-            start,
-        }) => {
-            let start = if *in_word { *start } else { s.len() };
-            if *first && quote.is_none() {
-                Ctx::Command(start)
-            } else {
-                Ctx::Argument(start)
-            }
-        }
-        _ if quote.is_some() => Ctx::Nothing,
-        _ => Ctx::Python,
-    }
-}
-
-impl Completer for Shell {
-    fn complete(&mut self, line: &str, pos: usize) -> reedline::CompletionResult {
-        let before = &line[..pos];
-        let ctx = context(before);
-        let shell = !matches!(ctx, Ctx::Python);
-        let (start, mut found) = match ctx {
-            Ctx::Nothing => (pos, Vec::new()),
-            Ctx::Command(start) if !before[start..].contains('/') => {
-                (start, commands(&before[start..]))
-            }
-            Ctx::Command(start) | Ctx::Argument(start) => (start, files(&before[start..])),
-            Ctx::Python => python_names(before),
-        };
-        for s in &mut found {
-            s.span = Span::new(start, pos);
-            // As in bash: a command or file is followed by a space once taken; a directory isn't.
-            s.append_whitespace = shell && !s.value.ends_with('/');
-        }
-        reedline::CompletionResult::fresh(found)
-    }
-}
-
-/// Paths starting with `word` (unquoted first), escaped for the shell; directories end with `/`.
-/// The menu shows their names, colored like `ls` does (`LS_COLORS`).
-fn files(word: &str) -> Vec<Suggestion> {
-    let mut path = String::new();
-    let mut chars = word.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' | '"' => {}
-            '\\' => path.extend(chars.next()),
-            c => path.push(c),
-        }
-    }
-    let (dir, prefix) = path
-        .rsplit_once('/')
-        .map_or(("", path.as_str()), |(d, p)| (d, p));
-    let dir = if path.contains('/') {
-        format!("{dir}/")
-    } else {
-        String::new()
-    };
-    let home = std::env::var("HOME").unwrap_or_default();
-    let real = match dir.strip_prefix('~') {
-        Some(rest) if rest.starts_with('/') => format!("{home}{rest}"),
-        _ => dir.clone(),
-    };
-    let Ok(entries) = std::fs::read_dir(if real.is_empty() { "." } else { &real }) else {
-        return Vec::new();
-    };
-    let colors = LsColors::from_env().unwrap_or_default();
-    let mut found = Vec::new();
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(prefix) {
-            continue;
-        }
-        let mut value = String::new();
-        for c in format!("{dir}{name}").chars() {
-            if c.is_whitespace() || "'\"\\|&;<>()*?[]$@#".contains(c) {
-                value.push('\\');
-            }
-            value.push(c);
-        }
-        let slash = if e.path().is_dir() { "/" } else { "" };
-        found.push(Suggestion {
-            value: value + slash,
-            display_override: Some(name + slash),
-            style: colors
-                .style_for_path(e.path())
-                .map(|s| s.to_nu_ansi_term_style()),
-            ..Default::default()
-        });
-    }
-    found.sort_by(|a, b| a.value.cmp(&b.value));
-    found
-}
-
-fn suggestions(mut names: Vec<String>) -> Vec<Suggestion> {
-    names.sort();
-    names.dedup();
-    names
-        .into_iter()
-        .map(|value| Suggestion {
-            value,
-            ..Default::default()
-        })
-        .collect()
-}
-
-/// Builtins and executables on PATH starting with `prefix`.
-fn commands(prefix: &str) -> Vec<Suggestion> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut names: Vec<String> = run::builtin_names()
-        .iter()
-        .filter(|n| n.starts_with(prefix))
-        .map(|n| n.to_string())
-        .collect();
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path) {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(prefix)
-                && std::fs::metadata(e.path())
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            {
-                names.push(name);
-            }
-        }
-    }
-    suggestions(names)
-}
-
-/// Python names (or attributes after a dot) starting with the word before the cursor.
-fn python_names(before: &str) -> (usize, Vec<Suggestion>) {
-    let start = before
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '.'))
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let word = &before[start..];
-    if word.is_empty() || word.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
-        return (before.len(), Vec::new());
-    }
-    Python::attach(|py| {
-        let found = (|| -> PyResult<(usize, Vec<String>)> {
-            let globals = py.import("__main__")?.dict();
-            let builtins = py.import("builtins")?;
-            if let Some(dot) = word.rfind('.') {
-                let mut names = word[..dot].split('.');
-                let first = names.next().unwrap_or_default();
-                let mut obj = match globals.get_item(first)? {
-                    Some(o) => o,
-                    None => builtins.getattr(first)?,
-                };
-                for n in names {
-                    obj = obj.getattr(n)?;
-                }
-                let attr = &word[dot + 1..];
-                let all: Vec<String> = obj.dir()?.extract()?;
-                let names = all
-                    .into_iter()
-                    .filter(|n| n.starts_with(attr) && (!attr.is_empty() || !n.starts_with('_')));
-                return Ok((start + dot + 1, names.collect()));
-            }
-            let mut all: Vec<String> = globals.keys().extract()?;
-            all.extend(builtins.dir()?.extract::<Vec<String>>()?);
-            all.extend(
-                py.import("keyword")?
-                    .getattr("kwlist")?
-                    .extract::<Vec<String>>()?,
-            );
-            Ok((
-                start,
-                all.into_iter().filter(|n| n.starts_with(word)).collect(),
-            ))
-        })();
-        match found {
-            Ok((s, names)) => (s, suggestions(names)),
-            Err(_) => (before.len(), Vec::new()),
-        }
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn file_completion() {
-        let dir = std::env::temp_dir().join(format!("prsh-files-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("my dir")).unwrap();
-        std::fs::write(dir.join("my file"), "").unwrap();
-        std::fs::write(dir.join(".hidden"), "").unwrap();
-        let found = files(&format!("{}/", dir.display()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let shown: Vec<_> = found.iter().map(|s| s.display_value()).collect();
-        assert_eq!(shown, [".hidden", "my dir/", "my file"]);
-        assert!(found[1].value.ends_with("/my\\ dir/"), "{}", found[1].value);
-        assert!(found[1].style.is_some(), "directories are colored");
-    }
-
-    #[test]
-    fn completion_context() {
-        let kind = |s: &str| match context(s) {
-            Ctx::Nothing => "nothing".to_string(),
-            Ctx::Python => "python".to_string(),
-            Ctx::Command(start) => format!("command:{}", &s[start..]),
-            Ctx::Argument(start) => format!("argument:{}", &s[start..]),
-        };
-        assert_eq!(kind("pri"), "python");
-        assert_eq!(kind("$ht"), "command:ht");
-        assert_eq!(kind("x = $(gi"), "command:gi");
-        assert_eq!(kind("$(git sta"), "argument:sta");
-        assert_eq!(kind("$(ls | gr"), "command:gr");
-        assert_eq!(kind("$(ls @(os.pa"), "python");
-        assert_eq!(kind("$(ls @(f(1)) sr"), "argument:sr");
-        assert_eq!(kind("$(ls) + le"), "python");
-        assert_eq!(kind("'$(ls"), "nothing");
-        assert_eq!(kind("x  # $(ls"), "nothing");
-        assert_eq!(kind("$(cat \"my fi"), "argument:\"my fi");
-        assert_eq!(kind("$(cat my\\ fi"), "argument:my\\ fi");
-        assert_eq!(kind("$(\\ls"), "command:\\ls");
-    }
 }

@@ -1,0 +1,15 @@
+# A module written in prsh: `import countlib` finds it next to the script that imports it
+# (see use-module.prsh), or anywhere on sys.path.
+
+def lines(path):
+    """The number of lines in a file."""
+    return int($(wc -l < @path))
+
+def matches(pattern, *paths):
+    """The number of lines matching a pattern, in all the files."""
+    try:
+        return len($(grep -hE @pattern @paths).splitlines())
+    except ShellError as e:
+        if e.code == 1:  # no match
+            return 0
+        raise

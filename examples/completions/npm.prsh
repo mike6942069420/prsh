@@ -1,0 +1,27 @@
+# npm: its commands, then the scripts of the nearest package.json after `npm run`.
+import json, os
+
+COMMANDS = """
+    access adduser audit bugs cache ci completion config dedupe deprecate diff dist-tag docs
+    doctor edit exec explain explore find-dupes fund help hook init install install-ci-test
+    install-test link login logout ls org outdated owner pack ping pkg prefix profile prune
+    publish query rebuild repo restart root run search set shrinkwrap star stars start stop
+    team test token uninstall unpublish unstar update version view whoami
+""".split()
+
+def scripts():
+    folder = os.getcwd()
+    while True:
+        path = os.path.join(folder, "package.json")
+        if os.path.isfile(path):
+            return list(json.load(open(path)).get("scripts", {}))
+        if folder == "/":
+            return []
+        folder = os.path.dirname(folder)
+
+def complete(words):
+    if len(words) == 2:
+        return COMMANDS
+    if words[1] in ("run", "run-script", "rum", "urn") and len(words) == 3:
+        return scripts()
+    return None  # files

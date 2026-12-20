@@ -3,6 +3,29 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.7.0 (2026-12-20)
+- `-x` prints each command to stderr before it runs, expanded and quoted.
+- `-i` starts the interactive shell after a script or `-c`, in its namespace, without
+  `~/.prshrc`.
+- Completion files: `<command>.prsh`, in `~/.config/prsh/completions/` or `prsh/completions/` in
+  `$XDG_DATA_DIRS`, defines `complete(words)`, which Tab calls for that command's arguments.
+  `--no-completions` loads none.
+- `examples/`: scripts, and completion files for git, docker, nix, cargo, ssh, systemctl, sudo
+  and more.
+- Tab completes folders after `cd`, job numbers after `fg` and `bg`, and prsh's options after
+  `prsh`, and only folders and programs for a command typed as a path (`./ru`). A word ending
+  with `=` isn't followed by a space.
+- Tab completes `@name` in a command with Python names, and a bare `@` lists the session's own.
+- The Nix package installs a man page, `man prsh`, made from the README.
+- Ctrl-C stops a completion file that takes too long, and Esc then closes its empty list.
+- Without `HOME`, or with a relative one, the interactive shell runs no `.prshrc` and keeps its
+  history in memory. It used the current folder's files.
+- `exit()` in `~/.prshrc` runs `atexit` functions and writes out what was printed.
+- A script's background commands no longer stay as zombies once they end.
+- A failed command longer than 117 bytes with non-ASCII text no longer crashes prsh.
+- The `^` under a syntax error is in the right column after non-ASCII text.
+- `prsh --translate script.prsh | head` no longer crashes.
+
 ## 0.6.0 (2026-12-16)
 - The interactive shell starts in shell mode: each new line starts as `$()`, the cursor inside,
   and the prompt's last space is a red dot. Ctrl-X switches it, putting the line in `$()` or
@@ -29,7 +52,7 @@ existing script behave differently.
 
 ## 0.3.0 (2026-12-14)
 - **Breaking:** inside double quotes, only `@(...)` inserts a value. `"@name"` is now plain text,
-  so `"me@example.com"` stays as written; write `"@(name)"` to insert a variable.
+  so `"me@example.com"` stays as written. Write `"@(name)"` to insert a variable.
 
 ## 0.2.1 (2026-12-14)
 - Install instructions: `cargo install prsh --locked`, or the flake pinned to a release on NixOS.
@@ -44,7 +67,7 @@ First release on crates.io.
 - A background command (`&`) shows its job number only in the interactive shell, not in scripts.
 - Command line: `-h`/`--help`, `-V`/`--version`, `prsh - ARGS` (script on stdin, with arguments),
   clear usage errors. The interactive shell starts only when both stdin and stdout are a
-  terminal; otherwise `prsh` runs the script on stdin (`$(prsh)` no longer hangs).
+  terminal. Otherwise `prsh` runs the script on stdin (`$(prsh)` no longer hangs).
 - Fixed: `$` commands in a lambda (`f = lambda: $ls`) are captured, not run as statements.
 - NixOS: an overlay (`pkgs.prsh`, built with the system's nixpkgs) and `withPackages` to add
   Python packages.
@@ -54,7 +77,7 @@ First release on crates.io.
 The first version.
 - The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   commands, failures as `ShellError` exceptions.
-- Scripts, `-c` and stdin, with tracebacks on your own lines; `--check` and `--translate`.
+- Scripts, `-c` and stdin, with tracebacks on your own lines, and `--check` and `--translate`.
 - Importing `.prsh` files as modules.
 - The interactive shell: multi-line blocks, completion, history (readable only by you), Ctrl-R,
   Ctrl-Space and Ctrl-X, job control, terminal integration.

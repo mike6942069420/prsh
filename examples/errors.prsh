@@ -1,0 +1,42 @@
+#!/usr/bin/env prsh
+# Failures are exceptions: a script stops at the first one, unless it catches it.
+from contextlib import suppress
+
+# Allow a failure.
+with suppress(ShellError):
+    $(rm /tmp/prsh-example-that-does-not-exist 2> /dev/null)
+
+# Look at it: its exit code, its command, and its output when it was captured.
+try:
+    out = $(sh -c 'echo partial output; exit 3')
+except ShellError as e:
+    print("code:", e.code)
+    print("cmd:", e.cmd)
+    print("out:", repr(e.out))
+
+# Use the exit code as an answer: grep -q fails when nothing matches.
+def has_line(path, text):
+    try:
+        $(grep -qF @text @path)
+        return True
+    except ShellError as e:
+        if e.code == 1:
+            return False
+        raise  # 2: grep itself failed (no such file...)
+
+print("root in passwd:", has_line("/etc/passwd", "root:"))
+print("nobody-at-all in passwd:", has_line("/etc/passwd", "nobody-at-all:"))
+
+# A pipeline fails if any of its commands fails...
+try:
+    $(false | cat)
+except ShellError as e:
+    print("pipeline failed:", e.code)
+
+# ...but not when a command is stopped because its reader stopped reading.
+first = $(yes | head -n 1)
+print("yes | head gives", repr(first))
+
+# Uncaught, it ends the script with the command's exit code (here 1), after the traceback.
+$(false)
+print("never printed")

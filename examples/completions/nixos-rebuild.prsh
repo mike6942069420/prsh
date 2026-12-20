@@ -1,0 +1,17 @@
+# nixos-rebuild: its actions and options. A flake after --flake is a file or folder (path#name).
+
+ACTIONS = ["switch", "boot", "test", "build", "dry-build", "dry-activate", "edit", "repl",
+           "build-vm", "build-vm-with-bootloader", "list-generations"]
+OPTIONS = ["--flake", "--upgrade", "--upgrade-all", "--rollback", "--install-bootloader",
+           "--show-trace", "--fast", "--no-reexec", "--sudo", "--use-remote-sudo", "--ask-sudo-password",
+           "--target-host", "--build-host", "--profile-name", "--specialisation", "--impure",
+           "--offline", "--verbose", "--keep-going", "--print-build-logs", "--json"]
+
+def complete(words):
+    if words[-2] == "--flake":
+        return None  # files
+    if words[-2] in ("--target-host", "--build-host", "--profile-name", "-p", "--specialisation", "-c"):
+        return []
+    if words[-1].startswith("-"):
+        return OPTIONS
+    return ACTIONS

@@ -1,0 +1,10 @@
+#!/usr/bin/env prsh
+# Commits per author in the current git repository, most first.
+#   ./git-authors.prsh "3 months ago"
+from collections import Counter
+
+since = ${1} or "1 year ago"
+authors = Counter($(git log --since @since --format=%aN).splitlines())
+width = max(map(len, authors), default=0)
+for author, n in authors.most_common():
+    print(f"{author:<{width}}  {n:>5}  {'#' * min(n, 50)}")

@@ -1,0 +1,15 @@
+# pgrep: the names of the running programs, read from /proc, or its options after -.
+import os
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-a", "-c", "-f", "-l", "-n", "-o", "-u", "-x"]
+    if words[-2] == "-u":
+        return [line.split(":")[0] for line in open("/etc/passwd")]
+    names = []
+    for p in os.listdir("/proc"):
+        try:
+            names.append(open(f"/proc/{p}/comm").read().strip())
+        except OSError:  # not a process, or it has ended
+            pass
+    return names

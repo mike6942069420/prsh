@@ -1,8 +1,8 @@
 # prsh
 
-Syntax highlighting for [prsh](https://github.com/mike6942069420/prsh), a shell whose language is
-Python: shell commands are written with `$`, everything else is plain Python. Install the shell from
-there.
+Syntax highlighting for [prsh](https://github.com/mike6942069420/prsh), a shell with Python as its
+language. In prsh, commands start with `$` and everything else is plain Python. The extension
+doesn't include prsh itself, which you install from its repository.
 
 ```prsh
 files = $(ls *.rs)
@@ -18,7 +18,7 @@ ${EDITOR} = "vim"
 - **Python**, with VS Code's own Python grammar.
 - **Commands:** `$(...)` and `$word`, the command names, pipes, redirections, `&`, globs, `~` and
   quotes.
-- **Python values in commands:** `@name` and `@(expr)`; inside double quotes, only `@(expr)`.
+- **Python values in commands:** `@name` and `@(expr)`, but only `@(expr)` inside double quotes.
 - **Environment variables:** `${NAME}`.
 - **Errors:** `;`, `&&` and `||` inside a command, which prsh doesn't support.
 
@@ -27,6 +27,7 @@ Error checking and completion: the Python extension doesn't analyse `.prsh` file
 `prsh --check` for syntax errors.
 
 ## Changelog
+- **0.1.8** (2026-12-20): a shorter description, and an opening that says what prsh is.
 - **0.1.7** (2026-12-16): a link to prsh at the top of this page.
 - **0.1.6** (2026-12-16): links to the repository and its issues.
 - **0.1.5** (2026-12-16): this changelog.

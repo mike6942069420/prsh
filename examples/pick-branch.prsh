@@ -1,0 +1,11 @@
+#!/usr/bin/env prsh
+# Switches to a git branch picked with fzf, the most recently used first.
+# fzf draws on the terminal itself, so its choice can be captured.
+import sys
+
+branches = $(git branch --sort=-committerdate '--format=%(refname:short)')
+try:
+    choice = $(fzf --height=40% --reverse --prompt "branch> " <<< @branches)
+except ShellError:  # Esc or Ctrl-C in fzf
+    sys.exit(1)
+$(git switch @choice)

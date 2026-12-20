@@ -1,0 +1,11 @@
+# kill: signal names after -, otherwise process ids (yours), read from /proc.
+import os, signal
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-" + s.name[3:] for s in signal.Signals] + ["-l", "-s"]
+    if words[-2] == "-s":
+        return [s.name[3:] for s in signal.Signals]
+    me = os.getuid()
+    return [p for p in os.listdir("/proc")
+            if p.isdigit() and os.stat(f"/proc/{p}").st_uid == me]

@@ -334,6 +334,39 @@ fn an_ignored_sigchld_is_not_inherited() {
     );
 }
 
+/// The error of a long command is cut, on a character: `é` is two bytes.
+#[test]
+fn long_failed_commands() {
+    let a = "a".repeat(110);
+    fails(
+        "long",
+        &format!("$(false {a}{})", "é".repeat(10)),
+        1,
+        &format!("ShellError: 'false {a}...' exited with status 1"),
+    );
+}
+
+/// A script's background commands are collected once they end: none stays a zombie.
+#[test]
+fn background_commands_are_collected() {
+    let code = r#"
+import os, time
+for _ in range(3):
+    $(true &)
+time.sleep(0.5)
+$(true)
+zombies = 0
+for p in os.listdir("/proc"):
+    try:
+        state, ppid = open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[:2]
+    except (OSError, ValueError):
+        continue
+    zombies += state == "Z" and int(ppid) == os.getpid()
+print(zombies)
+"#;
+    ok("reap", code, "0\n");
+}
+
 #[test]
 fn failures_are_exceptions() {
     let code = r#"
@@ -429,6 +462,9 @@ fn syntax_errors_show_the_users_line() {
         ("$(echo 'open)", "missing ' to close"),
         ("${}", "expected ${NAME}"),
         ("x = 1\ny = $(ls) +", "y = $(ls) +"),
+        // An f-string's {} is Python's: prsh doesn't rewrite it.
+        ("print(f\"{${0}}\")", "f-string"),
+        ("print(f\"{$(date)}\")", "f-string"),
         (
             "$(echo hi)print(1)",
             "    $(echo hi)print(1)\nSyntaxError: invalid syntax\n",
@@ -541,14 +577,85 @@ fn script_files_stdin_and_imports() {
     let o = run_in(&d, &["--version"], "");
     assert_eq!(o.out, format!("prsh {}\n", env!("CARGO_PKG_VERSION")));
     for (args, msg) in [
-        (&["-x"][..], "prsh: unknown option -x\nusage: "),
+        (&["-y"][..], "prsh: unknown option -y\nusage: "),
+        (&["-xy"], "prsh: unknown option -xy\nusage: "),
         (&["-c"], "prsh: -c needs CODE\nusage: "),
+        (&["-x", "-c"], "prsh: -c needs CODE\nusage: "),
+        // The shell `-i` starts needs one, and nothing runs before that's known.
+        (
+            &["-i", "-c", "print('ran')"],
+            "prsh: -i needs a terminal\nusage: ",
+        ),
+        (
+            &["-xi", "-c", "print('ran')"],
+            "prsh: -i needs a terminal\nusage: ",
+        ),
         (&["--check"], "prsh: --check needs FILEs\nusage: "),
         (&["missing.prsh"], "prsh: missing.prsh: No such file"),
     ] {
         let o = run_in(&d, args, "");
         assert!(o.code == 2 && o.err.starts_with(msg), "{args:?}: {}", o.err);
+        assert_eq!(o.out, "");
     }
+}
+
+#[test]
+fn trace() {
+    let d = dir("trace");
+    for f in ["a.txt", "b.txt"] {
+        std::fs::write(d.join(f), "").unwrap();
+    }
+    // Each command after expansion, quoted where needed, with its pipes, redirections and `&`;
+    // a nested command first, since it runs first. Builtins too.
+    let script = "msg = \"it's done\"
+$(echo @msg)
+$(ls *.txt | grep a > out.txt 2>&1)
+x = $(tr a-z A-Z < out.txt 2>> err.txt)
+$(cat >> out.txt 2> err.txt <<< @x)
+$(echo $(echo in) '' ~ a=1,b:2+3%./x_y-z &)
+$(cd .)";
+    let o = run_in(&d, &["-x", "-c", script], "");
+    let home = d.to_string_lossy();
+    assert_eq!(
+        (o.err, o.code),
+        (
+            format!(
+                "+ echo 'it'\\''s done'
++ ls a.txt b.txt | grep a > out.txt 2>&1
++ tr a-z A-Z < out.txt 2>> err.txt
++ cat >> out.txt 2> err.txt <<< A.TXT
++ echo in
++ echo in '' {home} a=1,b:2+3%./x_y-z &
++ cd .
+"
+            ),
+            0
+        )
+    );
+    // Options come before the rest, apart or together; what follows belongs to the script.
+    let o = run_in(&d, &["-xx", "-c", "import sys; print(sys.argv)", "-x"], "");
+    assert_eq!((o.out.as_str(), o.err.as_str()), ("['-c', '-x']\n", ""));
+    let o = run_in(&d, &["-x", "-", "a"], "$(echo @(${0}) @(${1}))");
+    assert_eq!((o.out.as_str(), o.err.as_str()), ("- a\n", "+ echo - a\n"));
+    // `--no-completions` goes with them (and isn't `-i`, though it has an i).
+    let o = run_in(&d, &["--no-completions", "-x", "-c", "$(echo ok)"], "");
+    assert_eq!(
+        (o.out.as_str(), o.err.as_str(), o.code),
+        ("ok\n", "+ echo ok\n", 0)
+    );
+    // In order with Python's own output, even when it's buffered (a pipe).
+    let (mut r, w) = std::io::pipe().unwrap();
+    Command::new(env!("CARGO_BIN_EXE_prsh"))
+        .args(["-x", "-c", "print('py')\n$(echo sh)"])
+        .stdout(w.try_clone().unwrap())
+        .stderr(w)
+        .status()
+        .unwrap();
+    let mut both = String::new();
+    std::io::Read::read_to_string(&mut r, &mut both).unwrap();
+    assert_eq!(both, "py\n+ echo sh\nsh\n");
+    // Without `-x`, nothing.
+    assert_eq!(prsh("trace_off", "$(echo off)").err, "");
 }
 
 #[test]
@@ -615,6 +722,44 @@ fn check_and_translate() {
         "for s in ['a']:\n    __prsh_sh__(0, \"touch @s\", s)\n"
     );
     assert_eq!(run_in(&d, &["--check"], "").code, 2);
+}
+
+/// `--translate` into a reader that stops early (`| head`) stops quietly.
+#[test]
+fn translate_into_a_closed_pipe() {
+    let d = dir("translate_pipe");
+    std::fs::write(d.join("big.prsh"), "$(echo hi)\n".repeat(20000)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prsh"))
+        .args(["--translate", "big.prsh"])
+        .current_dir(&d)
+        .env("HOME", &d)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // the reader is gone before prsh writes
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!((err.as_ref(), o.status.code()), ("", Some(0)));
+}
+
+/// The examples, completion files included, stay valid prsh.
+#[test]
+fn examples_are_valid() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut args = vec!["--check".to_string()];
+    for d in [root.clone(), root.join("completions")] {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "prsh") {
+                args.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    assert!(args.len() > 40);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_in(&dir("examples"), &args, "");
+    assert_eq!((o.err.as_str(), o.code), ("", 0));
 }
 
 #[test]

@@ -11,12 +11,21 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pyo3::create_exception!(builtins, ShellError, pyo3::exceptions::PyException);
 
 /// Script arguments: `${0}`, `${1}`, ...
 pub static ARGV: OnceLock<Vec<OsString>> = OnceLock::new();
+
+/// `-x`: each command is printed to stderr before it runs.
+pub static TRACE: AtomicBool = AtomicBool::new(false);
+
+/// Set while Tab runs a completion file. Its commands then leave the terminal to the line editor:
+/// no process group of their own and no terminal modes restored (the editor's raw mode stays), no
+/// input from it, no error messages or `-x` lines on it.
+pub static COMPLETING: AtomicBool = AtomicBool::new(false);
 
 /// Set when the shell is interactive and owns the terminal: enables job control.
 static TERM: OnceLock<Term> = OnceLock::new();
@@ -36,6 +45,16 @@ struct Job {
 
 static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 
+/// Background commands started without job control (scripts, completion files): collected once
+/// they end, so they don't stay as zombies. Only these pids: waiting for any child could take the
+/// status another thread, or Python's `subprocess`, is waiting for.
+static UNREAPED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn reap_background() {
+    let mut pids = UNREAPED.lock().unwrap_or_else(|e| e.into_inner());
+    pids.retain(|&pid| unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0);
+}
+
 const BUILTINS: [&str; 4] = ["cd", "jobs", "fg", "bg"];
 
 /// Writes out what Python's `sys.stdout` and `sys.stderr` hold in their buffers.
@@ -47,6 +66,18 @@ pub fn flush_python(py: Python) {
             }
         }
     }
+}
+
+/// The terminal, when commands get job control: in the interactive shell, but not while Tab runs a
+/// completion file.
+fn job_control() -> Option<&'static Term> {
+    TERM.get().filter(|_| !COMPLETING.load(Ordering::Relaxed))
+}
+
+/// The job numbers, which Tab completes after `fg` and `bg`.
+pub fn job_ids() -> Vec<String> {
+    let jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.iter().map(|j| j.id.to_string()).collect()
 }
 
 pub fn builtin_names() -> &'static [&'static str] {
@@ -140,6 +171,10 @@ impl Env {
 
 // -------------------------------------------------------------------- expansion
 
+fn is_list(v: &Bound<PyAny>) -> bool {
+    v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>()
+}
+
 fn to_os(v: &Bound<PyAny>) -> PyResult<OsString> {
     if v.is_none() {
         Err(PyTypeError::new_err("None can't be used in a command"))
@@ -147,17 +182,13 @@ fn to_os(v: &Bound<PyAny>) -> PyResult<OsString> {
         v.extract()
     } else if let Ok(b) = v.cast::<PyBytes>() {
         Ok(OsString::from_vec(b.as_bytes().to_vec()))
-    } else if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() {
+    } else if is_list(v) {
         Err(PyTypeError::new_err(
             "a list must be a whole word: write @x, not text@x",
         ))
     } else {
         v.str()?.extract()
     }
-}
-
-fn is_list(v: &Bound<PyAny>) -> bool {
-    v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>()
 }
 
 /// Expands one word into zero or more arguments.
@@ -241,12 +272,53 @@ fn display(args: &[OsString]) -> String {
         }
         s.push_str(&a.to_string_lossy());
         if s.len() > 120 {
-            s.truncate(117);
+            s.truncate(s.floor_char_boundary(117));
             s.push_str("...");
             break;
         }
     }
     s
+}
+
+/// A pipeline as `-x` shows it: expanded, and quoted so it reads (and pastes) as one `$(...)`.
+fn trace(procs: &[Proc], mode: u8) -> String {
+    let cmds: Vec<String> = procs
+        .iter()
+        .map(|p| {
+            let mut words: Vec<String> = p.args.iter().map(|a| quote(a)).collect();
+            for (kind, target) in &p.redirs {
+                let op = match kind {
+                    RedirKind::In => "<",
+                    RedirKind::HereStr => "<<<",
+                    RedirKind::Out => ">",
+                    RedirKind::Append => ">>",
+                    RedirKind::Err => "2>",
+                    RedirKind::ErrAppend => "2>>",
+                    RedirKind::ErrToOut => {
+                        words.push("2>&1".into());
+                        continue;
+                    }
+                };
+                words.push(format!("{op} {}", quote(target)));
+            }
+            words.join(" ")
+        })
+        .collect();
+    let background = if mode == BACKGROUND { " &" } else { "" };
+    format!("{}{background}", cmds.join(" | "))
+}
+
+/// An argument as it would be written: as it is, or in `'...'` if it has anything but letters,
+/// digits and `-_./=:,+%`.
+fn quote(arg: &OsStr) -> String {
+    let s = arg.to_string_lossy();
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+%".contains(c))
+    {
+        return s.into_owned();
+    }
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// `__prsh_sh__(mode, text, *slots)`: what every `$word` and `$(...)` becomes.
@@ -281,6 +353,9 @@ pub fn sh(py: Python, mode: u8, text: &str, slots: &Bound<PyTuple>) -> PyResult<
     }
 
     flush_python(py); // keep Python's own output in order with the commands' output
+    if TRACE.load(Ordering::Relaxed) && !COMPLETING.load(Ordering::Relaxed) {
+        eprintln!("+ {}", trace(&procs, mode));
+    }
 
     if let Some(name) = procs[0].args[0].to_str().filter(|n| BUILTINS.contains(n)) {
         if procs.len() > 1 {
@@ -305,7 +380,9 @@ pub fn sh(py: Python, mode: u8, text: &str, slots: &Bound<PyTuple>) -> PyResult<
 
 /// Opens the files of the redirections and wires the pipes, then spawns every process.
 fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<PyAny>> {
-    let term = TERM.get();
+    reap_background();
+    let completing = COMPLETING.load(Ordering::Relaxed);
+    let term = job_control();
     let foreground = mode != BACKGROUND;
     let n = procs.len();
     let mut pids = Vec::new();
@@ -331,24 +408,24 @@ fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<Py
             let mut stderr: Option<OwnedFd> = None;
             let mut err_to_out = false;
             for (kind, t) in &p.redirs {
-                let open = |append: bool| -> io::Result<OwnedFd> {
-                    let f = OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .append(append)
-                        .truncate(!append)
-                        .open(t);
-                    f.map(Into::into).map_err(|e| {
+                // The file, or an error that names it.
+                let named = |f: io::Result<File>| {
+                    f.map(OwnedFd::from).map_err(|e| {
                         io::Error::new(e.kind(), format!("{}: {e}", t.to_string_lossy()))
                     })
                 };
+                let open = |append: bool| {
+                    named(
+                        OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .append(append)
+                            .truncate(!append)
+                            .open(t),
+                    )
+                };
                 match kind {
-                    RedirKind::In => {
-                        let f = File::open(t).map_err(|e| {
-                            io::Error::new(e.kind(), format!("{}: {e}", t.to_string_lossy()))
-                        })?;
-                        stdin = Some(f.into());
-                    }
+                    RedirKind::In => stdin = Some(named(File::open(t))?),
                     RedirKind::HereStr => {
                         let (r, w) = io::pipe()?;
                         stdin = Some(r.into());
@@ -371,23 +448,30 @@ fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<Py
             }
             let mut c = Command::new(&p.args[0]);
             c.args(&p.args[1..]);
-            if let Some(fd) = stdin {
-                c.stdin(Stdio::from(fd));
-            }
+            match stdin {
+                Some(fd) => c.stdin(Stdio::from(fd)),
+                None if completing => c.stdin(Stdio::null()),
+                None => &mut c,
+            };
             if let Some(fd) = stdout {
                 c.stdout(Stdio::from(fd));
             }
-            if let Some(fd) = stderr {
-                c.stderr(Stdio::from(fd));
-            }
-            if let Some(t) = term {
-                let (fd, pg) = (t.fd, pgid);
+            match stderr {
+                Some(fd) => c.stderr(Stdio::from(fd)),
+                None if completing => c.stderr(Stdio::null()),
+                None => &mut c,
+            };
+            // The interactive shell ignores signals its children must not.
+            if let Some(t) = TERM.get() {
+                let (fd, pg, jobs) = (t.fd, pgid, term.is_some());
                 // Runs in the child between fork and exec: only async-signal-safe calls.
                 unsafe {
                     c.pre_exec(move || {
-                        libc::setpgid(0, pg);
-                        if foreground {
-                            libc::tcsetpgrp(fd, libc::getpgrp());
+                        if jobs {
+                            libc::setpgid(0, pg);
+                            if foreground {
+                                libc::tcsetpgrp(fd, libc::getpgrp());
+                            }
                         }
                         for s in [
                             libc::SIGINT,
@@ -449,9 +533,14 @@ fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<Py
 
     if mode == BACKGROUND && failure.is_none() {
         // A job number only means something where `fg` works: in the interactive shell.
-        if TERM.get().is_some() {
+        if term.is_some() {
             let id = add_job(pgid.max(pids[0]), pids.clone(), text.to_string());
             println!("[{id}] {}", pids[pids.len() - 1]);
+        } else {
+            UNREAPED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(&pids);
         }
         return Ok(py.None());
     }
@@ -503,7 +592,7 @@ enum Waited {
 
 /// Waits for every process of a job. Gives the terminal back to the shell afterwards.
 fn wait_job(pids: &[i32], pgid: i32, allow_stop: bool) -> Waited {
-    let term = TERM.get();
+    let term = job_control();
     let flags = if term.is_some() { libc::WUNTRACED } else { 0 };
     let mut statuses = vec![0; pids.len()];
     let mut stopped = None;
@@ -683,6 +772,7 @@ fn cd(py: Python, args: &[OsString]) -> PyResult<()> {
 
 /// Collects finished background jobs and reports them. Called before each prompt.
 pub fn reap_jobs() {
+    reap_background(); // those of a script before `-i`
     let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     jobs.retain_mut(|job| {
         job.pids.retain(|&pid| {

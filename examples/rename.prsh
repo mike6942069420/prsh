@@ -1,0 +1,21 @@
+#!/usr/bin/env prsh
+# Renames the files of the current folder with a regular expression. It only shows the new
+# names, unless given --yes.
+#   ./rename.prsh '(\d+)\.jpeg$' 'photo-\1.jpg' --yes
+import os, re, sys
+
+args = [a for a in sys.argv[1:] if a != "--yes"]
+if len(args) != 2:
+    sys.exit(f"usage: {sys.argv[0]} PATTERN REPLACEMENT [--yes]")
+pattern, replacement = re.compile(args[0]), args[1]
+
+for old in sorted(os.listdir(".")):
+    new = pattern.sub(replacement, old)
+    if new == old:
+        continue
+    if os.path.exists(new):
+        print(f"skipped {old}: {new} exists")
+    elif "--yes" in sys.argv:
+        $(mv -n -- @old @new)
+    else:
+        print(f"{old} -> {new}")

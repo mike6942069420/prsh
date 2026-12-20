@@ -1,0 +1,33 @@
+#!/usr/bin/env prsh
+# Runs a command again each time a file under the current folder changes. Ctrl-C stops.
+#   ./watch-run.prsh cargo test
+import os, sys, time
+
+command = sys.argv[1:]
+if not command:
+    sys.exit(f"usage: {sys.argv[0]} COMMAND [ARG...]")
+
+def state():
+    files = {}
+    for root, dirs, names in os.walk("."):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "target"]
+        for n in names:
+            path = os.path.join(root, n)
+            try:
+                files[path] = os.stat(path).st_mtime_ns
+            except FileNotFoundError:  # deleted meanwhile
+                pass
+    return files
+
+seen = None
+while True:
+    now = state()
+    if now != seen:
+        seen = now
+        $(clear)
+        try:
+            $(@command)
+            print("\n\x1b[32mok\x1b[0m")
+        except ShellError as e:
+            print(f"\n\x1b[31mfailed ({e.code})\x1b[0m")
+    time.sleep(0.5)

@@ -1,0 +1,17 @@
+#!/usr/bin/env prsh
+# Deletes the local git branches already merged into the main branch. It only lists them,
+# unless given --yes.
+import sys
+
+main = "main" if "main" in $(git branch '--format=%(refname:short)').split() else "master"
+current = $(git branch --show-current)
+merged = [b for b in $(git branch --merged @main '--format=%(refname:short)').splitlines()
+          if b not in (main, current)]
+
+if not merged:
+    print("nothing to delete")
+elif "--yes" in sys.argv:
+    $(git branch -d @merged)
+else:
+    print(f"merged into {main}:", *merged, sep="\n  ")
+    print("run again with --yes to delete them")

@@ -1,0 +1,10 @@
+#!/usr/bin/env prsh
+# A filter: reads text on stdin and prints its most common words.
+#   man bash | ./count-words.prsh 10
+import re, sys
+from collections import Counter
+
+top = int(${1} or 20)
+words = Counter(w.lower() for w in re.findall(r"[^\W\d_]{3,}", sys.stdin.read()))
+for word, n in words.most_common(top):
+    print(f"{n:>7}  {word}")

@@ -1,15 +1,15 @@
 [package]
 name = "prsh"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
-description = "A shell whose language is Python"
+description = "A shell with Python as its language"
 license = "GPL-3.0-only"
 repository = "https://github.com/mike6942069420/prsh"
 readme = "README.md"
 keywords = ["shell", "python"]
 categories = ["command-line-utilities"]
-include = ["/src/", "/tests/", "/README.md", "/CHANGELOG.md", "/LICENSE", "/Cargo.lock"]
+include = ["/src/", "/tests/", "/examples/", "/README.md", "/CHANGELOG.md", "/LICENSE", "/Cargo.lock"]
 
 [dependencies]
 pyo3 = "0.30"

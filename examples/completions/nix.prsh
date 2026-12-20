@@ -1,0 +1,14 @@
+# nix: asks nix itself. With NIX_GET_COMPLETIONS=N, nix prints the completions of its Nth
+# argument instead of running: first a line saying their kind ("normal", "attrs" for flake
+# outputs, or "filenames"), then one per line (a tab, then a description, may follow).
+# Flake outputs such as .#packages get a space after them, unlike in bash: delete it to go on.
+
+def complete(words):
+    n = len(words) - 1
+    try:
+        kind, *lines = $(env "NIX_GET_COMPLETIONS=@(n)" @words).splitlines()
+    except (ShellError, ValueError):  # it failed (a flake that doesn't evaluate...)
+        return []
+    if kind == "filenames":
+        return None  # files: prsh finds, quotes and colors them
+    return [line.split("\t")[0] for line in lines]

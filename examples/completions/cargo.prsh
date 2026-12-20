@@ -1,0 +1,38 @@
+# cargo: its commands (with those installed, like cargo-clippy, and aliases), rustup's
+# toolchains after +, and the project's targets and packages after --bin, --example, -p...
+import json
+
+def commands():
+    # "Installed Commands:", then one indented line each: name, then a description.
+    try:
+        return [line.split()[0] for line in $(cargo --list).splitlines()[1:] if line.strip()]
+    except ShellError:
+        return []
+
+def metadata():
+    try:
+        return json.loads($(cargo metadata --no-deps --format-version 1))
+    except ShellError:  # not in a project
+        return {"packages": []}
+
+def targets(kind):
+    return [t["name"] for p in metadata()["packages"] for t in p["targets"] if kind in t["kind"]]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if len(words) == 2:
+        if typed.startswith("+"):
+            try:
+                return ["+" + t.split()[0] for t in $(rustup toolchain list).splitlines()]
+            except ShellError:
+                return []
+        return commands()
+    if before in ("--bin", "--example", "--test", "--bench"):
+        return targets(before[2:])
+    if before in ("-p", "--package"):
+        return [p["name"] for p in metadata()["packages"]]
+    if typed.startswith("-"):
+        return ["--release", "--all-targets", "--all-features", "--features", "--bin", "--example",
+                "--test", "--bench", "--package", "--workspace", "--locked", "--offline",
+                "--target", "--jobs", "--verbose", "--quiet", "--help"]
+    return None  # files

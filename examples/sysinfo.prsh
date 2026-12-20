@@ -1,0 +1,18 @@
+#!/usr/bin/env prsh
+# A short summary of the machine, from commands and from /proc.
+import os
+
+def meminfo():
+    info = dict(line.split(":", 1) for line in open("/proc/meminfo"))
+    return {k: int(v.split()[0]) // 1024 for k, v in info.items()}  # MiB
+
+mem = meminfo()
+disk = $(df -h --output=used,size,pcent /).splitlines()[1].split()
+uptime = float(open("/proc/uptime").read().split()[0])
+
+print("host     ", $(uname -n), "-", $(uname -sr))
+print("uptime   ", f"{int(uptime // 86400)}d {int(uptime % 86400 // 3600)}h {int(uptime % 3600 // 60)}m")
+print("load     ", *(f"{x:.2f}" for x in os.getloadavg()))
+print("cpus     ", os.cpu_count())
+print("memory   ", f"{mem['MemTotal'] - mem['MemAvailable']} / {mem['MemTotal']} MiB used")
+print("disk /   ", f"{disk[0]} / {disk[1]} used ({disk[2]})")

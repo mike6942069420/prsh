@@ -1,0 +1,19 @@
+# make: the targets of the makefile here (or the one after -f, or in the folder after -C), read
+# with a regular expression: it sees the targets written as such, not those made by rules.
+import os, re
+
+def after(words, option, default):
+    return words[words.index(option) + 1] if option in words[:-1] else default
+
+def complete(words):
+    if words[-2] in ("-f", "-C", "--file", "--directory"):
+        return None  # files
+    folder = os.path.expanduser(after(words, "-C", "."))
+    for name in [after(words, "-f", None)] if "-f" in words[:-1] else ["GNUmakefile", "makefile", "Makefile"]:
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            text = open(path, errors="replace").read()
+            # "a b: deps" and "a::", but not ".PHONY:", "%.o:" or "X := 1"
+            found = re.findall(r"^([^\s:#=%.][^:#=%]*?)\s*::?(?!=)", text, re.M)
+            return " ".join(found).split()
+    return []

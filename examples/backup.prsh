@@ -1,0 +1,20 @@
+#!/usr/bin/env prsh
+# Backs a folder up into ~/backups as NAME-DATE.tar.gz, and keeps the newest 5 of that folder.
+#   ./backup.prsh ~/Documents
+import os, sys, time
+
+if ${1} is None:
+    sys.exit(f"usage: {sys.argv[0]} FOLDER")
+folder = os.path.abspath(${1})
+name = os.path.basename(folder)
+dest = os.path.expanduser("~/backups")
+
+$(mkdir -p @dest)
+archive = f"{dest}/{name}-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+$(tar -czf @archive -C @(os.path.dirname(folder)) @name)
+print("saved", archive, $(du -h @archive | cut -f1))
+
+old = sorted(f for f in os.listdir(dest) if f.startswith(name + "-"))[:-5]
+for f in old:
+    print("removing", f)
+    os.remove(os.path.join(dest, f))

@@ -91,11 +91,14 @@ pub fn command(src: &str) -> Option<(&str, usize)> {
     Some((word, 1))
 }
 
-/// 1-based line and column of a byte position.
+/// 1-based line and column of a byte position; the column counts characters, as Python's do.
 pub fn line_col(src: &str, pos: usize) -> (usize, usize) {
     let before = &src[..pos.min(src.len())];
     let line = before.matches('\n').count() + 1;
-    let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+    let col = before[before.rfind('\n').map_or(0, |i| i + 1)..]
+        .chars()
+        .count()
+        + 1;
     (line, col)
 }
 
@@ -841,6 +844,12 @@ mod tests {
         let out = tr("x = $(ls\n  -l\n  @(a +\n b))\ny = 2");
         assert_eq!(out.matches('\n').count(), 4);
         assert!(out.ends_with("\ny = 2"));
+    }
+
+    #[test]
+    fn error_columns_count_characters() {
+        // `é` is two bytes: Python's columns, where `^` goes, count characters.
+        assert_eq!(line_col("x\néé$(", 6), (2, 3));
     }
 
     #[test]

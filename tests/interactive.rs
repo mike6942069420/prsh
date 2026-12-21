@@ -580,6 +580,53 @@ fn editing_keys() {
 }
 
 #[test]
+fn last_word() {
+    let history = "$(echo alpha 'one two')\n\
+                   $(ls > beta.txt)\n\
+                   print('gamma')\n\
+                   $(echo delta |)\n";
+    let mut p = Pty::start("lastword", &[(".prsh_history", history)]);
+    // Alt-. puts in the last command's last word; again, the one before takes its place, skipping
+    // Python lines, as written; past the oldest, it stays.
+    p.send("$(echo ");
+    p.host("\x1b.");
+    p.expect(":~]@ $(echo delta");
+    p.host("\x1b.");
+    p.expect(":~]@ $(echo beta.txt");
+    p.host("\x1b.");
+    p.expect(":~]@ $(echo 'one two'");
+    p.host("\x1b.");
+    p.host("\x1b.");
+    p.send(")\r");
+    p.expect("$(echo 'one two')\n");
+    p.expect("one two\n");
+    // Once the line has changed, it starts again from the newest command, this session's.
+    p.send("$(echo ");
+    p.host("\x1b.");
+    p.send(" x ");
+    p.host("\x1b.");
+    p.send(" epsilon)\r");
+    p.expect("one two x one two epsilon\n");
+    // In shell mode, inside the `$()`.
+    p.host("\x18");
+    p.send("echo x ");
+    p.host("\x1b.");
+    p.send("\r");
+    p.expect("x epsilon\n");
+    // A line changed since gets a new word, even with the cursor back in the same place.
+    p.send("echo ");
+    p.host("\x1b.");
+    p.send("\x1b[DZ");
+    p.host("\x1b.");
+    p.send("\r");
+    p.expect("epsiloZepsilonn\n");
+    assert!(!p.out.contains("gamma"), "{}", p.out);
+    p.host("\x18");
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+#[test]
 fn reverse_search() {
     let history = "print('fi' + 'rst')\n\
                    for i in [1, 2]:<\\n>    print('loop', i)\n\

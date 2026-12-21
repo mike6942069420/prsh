@@ -328,6 +328,10 @@ They run inside prsh, so they can't be used in a pipeline or end with `&` or `|`
   error, as in a script).
 - **Ctrl-R:** searches the history for the text you type. Ctrl-R again goes to older matches,
   Enter puts the match on the line (Enter again runs it, unlike bash), and Ctrl-G or Esc cancels.
+- **Alt-.:** puts the last word of the last command at the cursor, as written, quotes included. So
+  after `$(mkdir new-folder)`, typing `$(cd ` and Alt-. gives `$(cd new-folder`. Pressed again, it
+  puts the last word of the command before in its place. Only a line that is one command (as for
+  Ctrl-X) counts, so Python lines are skipped, and the `&` or `|` that ends a command isn't a word.
 - **Other keys:** the usual emacs-style ones: Ctrl-A/E, Home/End, Ctrl-Left/Right or Alt-B/F,
   Ctrl-W/U/K/Y, Alt-Backspace, Up/Down, Ctrl-L, and Ctrl-Z to undo.
 
@@ -594,13 +598,13 @@ print (^seq 200000 | lines | into int | math sum)
 
 ## Project status
 
-Version 0.9. See the [changelog](CHANGELOG.md) for what changed.
+Version 0.10. See the [changelog](CHANGELOG.md) for what changed.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   jobs, failures as exceptions or as `True` / `False`.
 - [x] Scripts, `-c` and stdin, with tracebacks that show your own lines, and `--check` and
   `--translate` for build checks and linters.
-- [x] The interactive shell: multi-line blocks, completion, history, Ctrl-R, shell mode, job
+- [x] The interactive shell: multi-line blocks, completion, history, Ctrl-R, Alt-., shell mode, job
   control (Ctrl-Z, `fg`, `bg`), terminal integration.
 - [x] A Nix package (`nix build`), tested in the Nix sandbox.
 - [x] Importing `.prsh` files as modules.

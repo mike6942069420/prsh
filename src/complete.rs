@@ -429,6 +429,22 @@ fn context(s: &str) -> Ctx {
     }
 }
 
+/// The last word of a history entry that is one command (`syntax::command`), as written, for Alt-.
+/// The `&` or `|` that ends a command isn't a word, nor the `&1` of `2>&1`.
+pub fn last_word(entry: &str) -> Option<&str> {
+    let entry = entry.trim();
+    let (text, start) = syntax::command(entry)?;
+    let s = entry[..start + text.len()].trim_end_matches([' ', '\t', '\n', '&', '|']);
+    let (start, end) = match context(s) {
+        Ctx::Argument { start, words, file } if file && s[start..].starts_with('&') => {
+            *words.last()?
+        }
+        Ctx::Command(start) | Ctx::Argument { start, .. } => (start, s.len()),
+        _ => return None,
+    };
+    Some(&s[start..end]).filter(|w| !w.is_empty())
+}
+
 /// A word as written, without its quotes and backslashes.
 fn unquote(word: &str) -> String {
     let mut text = String::new();
@@ -716,6 +732,37 @@ mod tests {
         );
         assert_eq!(kind("$(echo 2 > o"), "argument:o [\"echo\", \"2\"] (file)");
         assert_eq!(kind("$(echo a2>o "), "argument: [\"echo\", \"a2\"]");
+    }
+
+    #[test]
+    fn last_words() {
+        let cases = [
+            ("$(ls -la /etc)", Some("/etc")),
+            ("$ls", Some("ls")),
+            ("$(ls)", Some("ls")),
+            ("  $(ls -la)  ", Some("-la")),
+            ("$(cat 'my notes.txt')", Some("'my notes.txt'")),
+            ("$(cp a my\\ file)", Some("my\\ file")),
+            ("$(ls @(names))", Some("@(names)")),
+            ("$(echo $(date))", Some("$(date)")),
+            ("$(cat a | grep b)", Some("b")),
+            ("$(ls); $(echo hi)", Some("hi")),
+            ("$(sleep 5 &)", Some("5")),
+            ("$(tail -f log |)", Some("log")),
+            ("$(ls > out.txt)", Some("out.txt")),
+            ("$(make all 2>&1)", Some("all")),
+            ("$(ls\n  -la)", Some("-la")),
+            ("$()", None),
+            ("$( & )", None),
+            ("x = 1", None),
+            ("x = $(ls -la)", None),
+            ("$ls.splitlines()", None),
+            ("$(ls) + 'a'", None),
+            ("for f in $(ls |):\n    print(f)", None),
+        ];
+        for (entry, word) in cases {
+            assert_eq!(last_word(entry), word, "{entry:?}");
+        }
     }
 
     #[test]

@@ -3,6 +3,10 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.10.0 (2026-12-21)
+- Alt-. puts the last word of the last command at the cursor, as in bash. Pressed again, it takes
+  the one of the command before.
+
 ## 0.9.0 (2026-12-21)
 - `$(cmd |)` gives a command's output line by line, as it comes, as in
   `for line in $(journalctl -f |):`. Leaving the loop early ends the command. A trailing `|` was a

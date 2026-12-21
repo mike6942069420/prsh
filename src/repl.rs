@@ -5,11 +5,12 @@ use pyo3::prelude::*;
 use reedline::{
     Color, ColumnarMenu, EditCommand, Emacs, ExternalPrinter, FileBackedHistory, KeyCode,
     KeyModifiers, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch,
-    PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, Signal,
-    default_emacs_keybindings,
+    PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, SearchDirection, SearchQuery,
+    Signal, default_emacs_keybindings,
 };
 use std::borrow::Cow;
 use std::io::Write;
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -80,15 +81,21 @@ pub fn run(rc: bool) -> i32 {
             ReedlineEvent::ExecuteHostCommand(String::new()),
         ]),
     );
-    // Ctrl-X switches shell mode, closing the menu, or leaving Ctrl-R as Esc does.
-    keys.add_binding(
-        KeyModifiers::CONTROL,
-        KeyCode::Char('x'),
-        ReedlineEvent::Multiple(vec![
-            ReedlineEvent::Esc,
-            ReedlineEvent::ExecuteHostCommand("mode".into()),
-        ]),
-    );
+    // Ctrl-X switches shell mode and Alt-. puts in a last word, closing the menu, or leaving
+    // Ctrl-R as Esc does.
+    for (modifier, key, command) in [
+        (KeyModifiers::CONTROL, 'x', "mode"),
+        (KeyModifiers::ALT, '.', "word"),
+    ] {
+        keys.add_binding(
+            modifier,
+            KeyCode::Char(key),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Esc,
+                ReedlineEvent::ExecuteHostCommand(command.into()),
+            ]),
+        );
+    }
     // Errors of completion files are printed above the line being edited. They are sent while a
     // key is handled, and reedline prints them right after it, so it needn't wake up to look.
     let errors = ExternalPrinter::default();
@@ -127,6 +134,7 @@ pub fn run(rc: bool) -> i32 {
         };
         terminal_marks(&host, &dir);
         rl = switch_line(rl, shell); // in shell mode, the line starts as `$()`, the cursor inside
+        let mut word = None;
         let signal = loop {
             match rl.read_line(&prompt) {
                 Ok(Signal::HostCommand(c)) if c == "mode" => {
@@ -134,6 +142,7 @@ pub fn run(rc: bool) -> i32 {
                     prompt.shell = shell;
                     rl = switch_line(rl, shell);
                 }
+                Ok(Signal::HostCommand(c)) if c == "word" => word = last_word(&mut rl, word),
                 Ok(Signal::HostCommand(_)) => rl = enter(rl),
                 other => break other,
             }
@@ -200,6 +209,49 @@ fn switch_line(mut rl: Reedline, shell: bool) -> Reedline {
         },
     ]);
     rl
+}
+
+/// Where Alt-. put a word: from which history entry (0 is the newest), where, and the input then.
+struct Word {
+    entry: usize,
+    place: Range<usize>,
+    input: String,
+}
+
+/// Alt-. puts the last word of the last command at the cursor. Pressed again, with the input as it
+/// left it, it puts the one of the command before in its place. Python lines don't count.
+fn last_word(rl: &mut Reedline, word: Option<Word>) -> Option<Word> {
+    let (input, cursor) = (rl.current_buffer_contents(), rl.current_insertion_point());
+    let again = word.filter(|w| w.input == input && w.place.end == cursor);
+    let from = again.as_ref().map_or(0, |w| w.entry + 1);
+    let history = rl
+        .history()
+        .search(SearchQuery::everything(SearchDirection::Backward, None));
+    let mut found = history
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .skip(from);
+    let Some((entry, text)) =
+        found.find_map(|(i, e)| Some((i, complete::last_word(&e.command_line)?.to_string())))
+    else {
+        return again;
+    };
+    let start = again.map_or(cursor, |w| w.place.start);
+    let end = start + text.len();
+    rl.run_edit_commands(&[
+        EditCommand::MoveToPosition {
+            position: start,
+            select: true,
+        },
+        EditCommand::InsertString(text),
+    ]);
+    let input = rl.current_buffer_contents().to_string();
+    Some(Word {
+        entry,
+        place: start..end,
+        input,
+    })
 }
 
 /// Enter runs the input, wherever the cursor is, unless it is `unfinished`: then it adds a line

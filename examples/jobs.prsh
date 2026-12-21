@@ -1,0 +1,22 @@
+#!/usr/bin/env prsh
+# Background jobs: $(cmd &) gives the job, to wait for or end.
+#   ./jobs.prsh
+import time
+
+# A server for as long as a check runs.
+server = $(python3 -m http.server 8765 2> /dev/null &)
+for _ in range(50):  # until it answers
+    if $?(curl -sf -o /dev/null http://localhost:8765/):
+        break
+    time.sleep(0.1)
+print("the server answers, pid", server.pid)
+server.kill()
+
+# Several at once, with a progress line while they run.
+jobs = [$(sleep @n &) for n in [1, 2, 3]]
+while any(job.running for job in jobs):
+    print(".", end="", flush=True)
+    time.sleep(0.5)
+for job in jobs:
+    job.wait()  # raises ShellError if it failed
+print(" all done")

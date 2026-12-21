@@ -1,0 +1,7 @@
+# printenv: the names of the environment variables, and its options.
+import os
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-0", "--null", "--help", "--version"]
+    return list(os.environ)

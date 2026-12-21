@@ -1,0 +1,17 @@
+# sysctl: the kernel's settings (the files under /proc/sys, as net.ipv4.ip_forward), with = after
+# -w, files after -p, and its options.
+import os
+
+OPTIONS = ["-A", "-a", "-b", "-e", "-N", "-n", "-p", "-q", "-r", "-w", "--all", "--binary",
+           "--ignore", "--load", "--names", "--pattern", "--quiet", "--system", "--values",
+           "--write", "--help", "--version"]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-p", "--load"):
+        return None
+    if typed.startswith("-"):
+        return OPTIONS
+    found = [os.path.join(folder, f)[10:].replace("/", ".")
+             for folder, _, files in os.walk("/proc/sys") for f in files]
+    return [f + "=" for f in found] if before in ("-w", "--write") else found

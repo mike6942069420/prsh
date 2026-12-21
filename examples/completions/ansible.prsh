@@ -1,0 +1,15 @@
+# ansible: asks the program itself, through Python's argcomplete library, as bash does: run with
+# _ARGCOMPLETE=1 and COMP_LINE (the line up to the cursor) in its environment, it writes its
+# completions to the file _ARGCOMPLETE_STDOUT_FILENAME names, instead of running. This file works
+# for any program that uses argcomplete, and ansible-playbook, nox, conda... are linked to it.
+# When it finds nothing: files, as with bash.
+
+def complete(words):
+    line = " ".join(words)
+    settings = ["_ARGCOMPLETE=1", "_ARGCOMPLETE_COMP_WORDBREAKS= ", f"COMP_LINE={line}",
+                f"COMP_POINT={len(line)}", "_ARGCOMPLETE_STDOUT_FILENAME=/dev/stdout"]
+    try:
+        out = $(env @settings @(words[0]))
+    except ShellError:
+        return None
+    return [w.strip() for w in out.split("\v")] if out else None  # one alone ends with a space

@@ -1,0 +1,22 @@
+# flask: asks the program itself, as Python's click library lets it: run with
+# _FLASK_COMPLETE=bash_complete (its name in capitals), COMP_WORDS (the words up to the cursor)
+# and COMP_CWORD (the typed word's index) in its environment, it prints its completions, as
+# "plain,value" lines, or "file," and "dir," for files. This file works for any program written
+# with click, and black, httpx, pipenv... are linked to it.
+import os, re, shlex
+
+def complete(words):
+    name = re.sub(r"\W", "_", os.path.basename(words[0])).upper()
+    settings = [f"_{name}_COMPLETE=bash_complete", f"COMP_WORDS={shlex.join(words)}",
+                f"COMP_CWORD={len(words) - 1}"]
+    try:
+        out = $(env @settings @(words[0]))
+    except ShellError:
+        return None
+    found = []
+    for line in out.splitlines():
+        kind, _, value = line.partition(",")
+        if kind in ("file", "dir"):
+            return None
+        found.append(value)
+    return found

@@ -1,0 +1,18 @@
+# pkg-config: the packages it knows (`pkg-config --list-all`), and its options. pkgconf is linked
+# to it.
+
+OPTIONS = """
+    --atleast-pkgconfig-version= --atleast-version= --cflags --cflags-only-I --cflags-only-other
+    --define-variable= --exact-version= --exists --help --libs --libs-only-L --libs-only-l
+    --libs-only-other --list-all --max-version= --modversion --print-errors --print-provides
+    --print-requires --print-requires-private --print-variables --short-errors --silence-errors
+    --static --uninstalled --validate --variable= --version
+""".split()
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return OPTIONS
+    try:
+        return [line.split()[0] for line in $(@(words[0]) --list-all).splitlines() if line.strip()]
+    except ShellError:
+        return []

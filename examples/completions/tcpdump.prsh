@@ -1,0 +1,38 @@
+# tcpdump: network interfaces after -i (those of /sys/class/net), files after -r and -w, and its
+# options, read from its --help. This file works for any command that takes an interface after
+# -i or as its argument (nethogs, nload, ifup...), and those examples/README.md lists are linked
+# to it.
+import os, re
+
+# Those whose arguments are interfaces. tcpdump's are an expression.
+ARGUMENTS = {"nethogs", "nload", "dhclient", "ifstat", "ifup", "ifdown", "ifquery", "ifstatus"}
+HELPS = {}  # program -> its options, read once
+
+def options(program):
+    if program not in HELPS:
+        try:
+            text = $(@program --help 2>&1)
+        except ShellError as e:  # some print their help and fail
+            text = e.out or ""
+        HELPS[program] = []
+        for line in text.splitlines():  # "  -c, --count <n>   stop after...": 2 spaces end it
+            if line.lstrip().startswith("-"):
+                before = line.strip().split("  ")[0]
+                HELPS[program] += re.findall(r"(?<![\w-])--?\w(?:[\w-]*\w)?", before)
+        # Or a usage, as tcpdump's: "[-AbdD#] [ -c count ] [--count]"
+        HELPS[program] += ["-" + c for group in re.findall(r"\[-(\w+)", text) for c in group]
+        HELPS[program] += re.findall(r"(?<=\[ )--?\w[\w-]*|(?<=\[)--\w[\w-]*", text)
+    return HELPS[program]
+
+def interfaces():
+    return [i for i in os.listdir("/sys/class/net") if os.path.isdir(f"/sys/class/net/{i}")]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-i", "-I", "--interface"):
+        return interfaces()
+    if typed.startswith("-"):
+        return options(words[0])
+    if os.path.basename(words[0]) in ARGUMENTS:
+        return interfaces()
+    return None if before in ("-r", "-w", "-F") else []

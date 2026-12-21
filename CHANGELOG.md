@@ -3,6 +3,28 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.8.0 (2026-12-21)
+- Ctrl-X during a Ctrl-R search leaves the search, as Esc does, and switches the line typed before
+  it. It did nothing.
+- Ctrl-G closes the completion list and gives back the line as it was before Tab.
+- About 580 more example completion files, for the programs bash-completion covers that are still
+  in use: lvm, cryptsetup, ps, dpkg, rpm, tcpdump, xrandr, sysctl..., and, by asking the program,
+  any Python program written with argcomplete or click and any Go program written with
+  urfave/cli. `ping.prsh` (and dig, nmap...) completes options too, and `python.prsh` modules
+  for pydoc.
+- `$?(...)` and `$?word` run a command and give `True` if it succeeded, `False` if not, instead of
+  raising `ShellError`: `if $?(grep -q x f):`, or `$?(rm stale.lock)` when a failure doesn't matter.
+  Inside a command, `$?` is a syntax error.
+- `$(cmd &)` gives the job, also as a value: `job = $(server &)`. It has `job.pid`, `job.running`,
+  `job.wait()`, which raises `ShellError` if the job failed, and `job.kill()`.
+- At the prompt, a paste of several lines shows the value of each expression line, as typing them
+  one by one does: `[1] 4242` for each `$(cmd &)`.
+- `$(cd dir &)` raises `ShellError`, as do `jobs`, `fg` and `bg` with `&`. It changed the
+  directory at once.
+- A pipeline stopped by Ctrl-Z after one of its commands failed still fails once `fg` resumes it,
+  and the error names the command that failed. The failure was forgotten.
+- A job that `fg` resumes and Ctrl-Z stops again keeps its number.
+
 ## 0.7.1 (2026-12-21)
 - The Nix package no longer fails to build now and then on a busy machine: the tests typed keys
   before the shell was ready for them.

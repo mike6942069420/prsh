@@ -261,8 +261,17 @@ pub fn compile<'py>(
     })?;
     let b = py.import("builtins")?;
     let compiled = if single {
-        b.call_method1("compile", (&code, filename, "single"))
-            .or_else(|_| b.call_method1("compile", (&code, filename, "exec")))
+        // The prompt shows each expression line's value, also in a paste of several lines:
+        // "single" mode takes one statement, so they go in one `Interactive` block, as Python's
+        // own prompt does. 0x400 is `PyCF_ONLY_AST`, `_ast` the built-in module behind `ast`.
+        b.call_method1("compile", (&code, filename, "exec", 0x400))
+            .and_then(|tree| {
+                let block = py.import("_ast")?.getattr("Interactive")?;
+                b.call_method1(
+                    "compile",
+                    (block.call1((tree.getattr("body")?,))?, filename, "single"),
+                )
+            })
     } else {
         b.call_method1("compile", (&code, filename, "exec"))
     };

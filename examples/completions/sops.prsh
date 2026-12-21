@@ -1,0 +1,13 @@
+# sops: asks the program itself, as Go's urfave/cli library lets it: given the words before the
+# cursor (and the typed one if it starts with -) then --generate-bash-completion, it prints its
+# completions, one per line, instead of running. This file works for any program written with
+# urfave/cli, and those examples/README.md lists are linked to it. When none starts with the
+# typed word: files, as with bash.
+
+def complete(words):
+    args = words[:-1] + [words[-1]] * words[-1].startswith("-")
+    try:
+        out = $(@args --generate-bash-completion)
+    except ShellError:
+        return None
+    return [w for w in out.split() if w.startswith(words[-1])] or None

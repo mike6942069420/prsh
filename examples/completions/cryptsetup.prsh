@@ -1,0 +1,36 @@
+# cryptsetup: its actions, then what each one takes, as its --help says: the open devices
+# (/dev/mapper) for <name>, disks and partitions (from lsblk) for <device>. And its options.
+import os, re
+
+HELP = None
+OPTION = re.compile(r"(?<![\w-])--?\w(?:[\w-]*\w)?")  # "-v", "--key-file"
+
+def usage():
+    global HELP
+    if HELP is None:
+        try:
+            HELP = $(cryptsetup --help)
+        except ShellError:
+            HELP = ""
+    return HELP
+
+def complete(words):
+    if words[-1].startswith("-"):  # "  -v, --verbose   Shows more...": 2 spaces end them
+        lines = [line.strip() for line in usage().splitlines() if line.lstrip().startswith("-")]
+        return [o for line in lines for o in OPTION.findall(line.split("  ")[0])]
+    # "\tclose <name> - close device", "\ttoken <add|remove> <device> - ..."
+    actions = dict(re.findall(r"(?m)^\t(\w+) ([<[]\S*)", usage()))
+    operands = [w for w in words[1:-1] if not w.startswith("-")]
+    if not operands:
+        return list(actions)
+    if len(operands) > 1:
+        return None if actions.get(operands[0]) == "<device>" else []  # a key file, a name
+    takes = actions.get(operands[0], "")
+    if takes == "<name>":
+        return [n for n in os.listdir("/dev/mapper") if n != "control"]
+    if takes == "<device>":
+        try:
+            return $(lsblk -lnpo NAME).splitlines()
+        except ShellError:
+            return []
+    return takes.strip("<>").split("|") if "|" in takes else []

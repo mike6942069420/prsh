@@ -1,0 +1,22 @@
+# rpm: installed packages (from `rpm -qa`) after a query (-q, -qi, -ql...), -e and -V, files
+# after -i, -U, -F and -qp (a .rpm), and its options.
+
+OPTIONS = """
+    -a -c -d -e -F -f -h -i -l -p -q -U -V -v --all --changelog --checksig --dbpath --erase
+    --force --freshen --help --import --info --install --list --nodeps --oldpackage --provides
+    --qf --query --queryformat --rebuilddb --reinstall --replacepkgs --requires --root --scripts
+    --test --upgrade --verify --version --whatprovides --whatrequires
+""".split()
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return OPTIONS
+    mode = next((w for w in words[1:-1] if w.startswith("-")), "")
+    on_installed = mode in ("--query", "--erase", "--verify") or (
+        mode[:2] in ("-q", "-e", "-V") and not set(mode) & set("pf"))
+    if on_installed and "-a" not in words:
+        try:
+            return $(rpm -qa --qf '%{NAME}\n').splitlines()
+        except ShellError:
+            return []
+    return None

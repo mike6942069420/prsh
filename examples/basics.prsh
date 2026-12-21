@@ -51,3 +51,12 @@ try:
     $(false)
 except ShellError as e:
     print("false failed with code", e.code)
+
+# $? gives True or False instead.
+if not $?(grep -q nothing-at-all /etc/hostname):
+    print("no match in /etc/hostname")
+
+# A trailing & runs it in the background, and gives its job.
+job = $(sleep 0.1 &)
+job.wait()
+print("job", job.pid, "ended")

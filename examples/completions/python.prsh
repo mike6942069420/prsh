@@ -1,6 +1,6 @@
 # python: modules after -m (those that interpreter can import, asked to it once, and their
 # submodules after a dot), and its options; otherwise files (a script, then its arguments).
-# python3 is linked to it.
+# python3, python3.13, pypy3... are linked to it, and pydoc, which takes modules.
 import os
 
 OPTIONS = ["-b", "-B", "-c", "-d", "-E", "-h", "-i", "-I", "-m", "-O", "-OO", "-P", "-q", "-s",
@@ -29,6 +29,10 @@ def modules(python, package):
 
 def complete(words):
     before, typed = words[-2], words[-1]
+    if os.path.basename(words[0]).startswith("pydoc"):  # pydoc3.14 asks python3.14
+        if typed.startswith("-"):
+            return ["-b", "-k", "-n", "-p", "-w"]
+        return modules(words[0].replace("pydoc", "python"), typed.rpartition(".")[0])
     # The arguments of the script, module or -c code: files.
     for i, word in enumerate(words[1:-1], 1):
         if not word.startswith("-") and words[i - 1] not in ("-m", "-c", "-W", "-X"):

@@ -26,9 +26,10 @@ def read(path):
         commands, options, in_commands = [], [], False
         for line in ESCAPES.sub("", text).splitlines():
             if TITLE.match(line):
-                # "Commands:", "systemd-timesyncd Commands:", "The commands are:", but not
-                # "use one of these commands:" (rm) or "to run a new command:" (taskset)
-                in_commands = bool(re.search(r"Commands|^\s*[A-Z].*\bcommands\b", line))
+                # "Commands:", "systemd-timesyncd Commands:", "The commands are:", "Available
+                # subcommands:" (svn), but not "use one of these commands:" (rm) or "to run a
+                # new command:" (taskset)
+                in_commands = bool(re.search(r"Commands|^\s*[A-Z].*commands\b", line))
             if m := OPTIONS.match(line):
                 for name, value in OPTION.findall(m[1]):
                     options += [name] if value != "=" else []  # "--color[=WHEN]" gives both

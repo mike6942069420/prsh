@@ -319,13 +319,18 @@ fn context(s: &str) -> Ctx {
             Frame::Py => match c {
                 b'#' => return Ctx::Nothing,
                 b'\'' | b'"' => quote = Some(c),
-                b'$' if next == Some(b'(') => {
-                    stack.push(shell(i + 2));
-                    i += 1;
-                }
-                b'$' if next != Some(b'{') => {
-                    if !b[i + 1..].iter().any(|&c| syntax::ends_py_word(c)) {
-                        return Ctx::Command(i + 1);
+                b'$' => {
+                    let k = i + 1 + usize::from(next == Some(b'?')); // after `$` or `$?`
+                    match b.get(k) {
+                        Some(b'(') => {
+                            stack.push(shell(k + 1));
+                            i = k;
+                        }
+                        Some(b'{') => {}
+                        _ if !b[k..].iter().any(|&c| syntax::ends_py_word(c)) => {
+                            return Ctx::Command(k);
+                        }
+                        _ => {}
                     }
                 }
                 b'(' | b'[' | b'{' => stack.push(Frame::Py),
@@ -666,6 +671,10 @@ mod tests {
         assert_eq!(kind("$ht"), "command:ht");
         assert_eq!(kind("x = $(gi"), "command:gi");
         assert_eq!(kind("$(git sta"), "argument:sta [\"git\"]");
+        assert_eq!(kind("if $?gi"), "command:gi");
+        assert_eq!(kind("if $?(gi"), "command:gi");
+        assert_eq!(kind("if $?(grep -"), "argument:- [\"grep\"]");
+        assert_eq!(kind("$?{HO"), "python");
         assert_eq!(kind("$(git "), "argument: [\"git\"]");
         assert_eq!(kind("$(ls | gr"), "command:gr");
         assert_eq!(kind("$(ls | grep -"), "argument:- [\"grep\"]");

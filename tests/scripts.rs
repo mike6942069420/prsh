@@ -367,6 +367,102 @@ print(zombies)
     ok("reap", code, "0\n");
 }
 
+/// `$?(...)`: success as `True` or `False`, the output on the terminal.
+#[test]
+fn success_as_a_bool() {
+    let code = r#"
+print($?(true), $?false, $?(false | true), $?(sh -c 'kill $$'))
+ok = $?(echo out)
+print(ok)
+$?(grep -q x /dev/null)
+print($?(cd /nowhere), $?(cd /))
+if not $?(grep -q nothing /dev/null):
+    print("no match")
+# What stops the command from running still raises.
+try:
+    $?(nosuchcommand)
+except ShellError as e:
+    print(e.code)
+try:
+    $?(cat < missing)
+except ShellError as e:
+    print(e.code)
+try:
+    $?(sh -c 'kill -INT $$')
+except KeyboardInterrupt:
+    print("interrupted")
+"#;
+    ok(
+        "status",
+        code,
+        "True False False False\nout\nTrue\nFalse True\nno match\n127\n1\ninterrupted\n",
+    );
+}
+
+/// `$(cmd &)` gives the job: its pid, whether it runs, `wait()` and `kill()`.
+#[test]
+fn background_jobs() {
+    let code = r#"
+import os, signal, threading, time
+j = $(sh -c 'echo $$ > pid; exit 3' &)
+time.sleep(0.3)
+$(true)  # collects it: its status is kept for wait()
+print(j.running, open("pid").read().strip() == str(j.pid), repr(j) == f"<job {j.pid}>")
+for _ in range(2):
+    try:
+        j.wait()
+    except ShellError as e:
+        print("failed", e.code, e.cmd)
+# A pipeline's pid is its last command's.
+j = $(sleep 0.3 | sh -c 'echo $$ > pid' &)
+print(j.running)
+j.wait()
+print(j.running, open("pid").read().strip() == str(j.pid))
+# kill() stops every command, also one that is stopped.
+j = $(sleep 30 | sleep 31 &)
+j.kill()
+try:
+    j.wait()
+except ShellError as e:
+    print("killed", e.code)
+j = $(sleep 30 &)
+os.kill(j.pid, signal.SIGSTOP)
+while open(f"/proc/{j.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
+    time.sleep(0.01)
+j.kill()
+try:
+    j.wait()
+except ShellError as e:
+    print("killed", e.code)
+# Ctrl-C stops wait(), not the job.
+j = $(sleep 30 &)
+threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
+try:
+    j.wait()
+except KeyboardInterrupt:
+    print("interrupted", j.running)
+j.kill()
+# Several at once.
+jobs = [$(sh -c @("exit " + str(n)) &) for n in [0, 0, 2]]
+codes = []
+for job in jobs:
+    try:
+        job.wait()
+        codes.append(0)
+    except ShellError as e:
+        codes.append(e.code)
+print(codes)
+"#;
+    ok(
+        "jobs",
+        code,
+        "False True True\n\
+         failed 3 ['sh', '-c', 'echo $$ > pid; exit 3']\n\
+         failed 3 ['sh', '-c', 'echo $$ > pid; exit 3']\n\
+         True\nFalse True\nkilled 143\nkilled 143\ninterrupted True\n[0, 0, 2]\n",
+    );
+}
+
 #[test]
 fn failures_are_exceptions() {
     let code = r#"
@@ -458,7 +554,19 @@ fn syntax_errors_show_the_users_line() {
         ("$(cat << EOF)", "<< is not supported"),
         ("$ ls", "expected a command after $"),
         ("$()", "empty command"),
-        ("x = $(sleep 1 &)", "& is only allowed"),
+        (
+            "$?(sleep 1 &)",
+            "$? waits for the command: it can't end with &",
+        ),
+        ("$? ls", "expected a command after $? (use $?(...)"),
+        (
+            "$(echo $?)",
+            "$? is only for Python code, as in `if $?(cmd):`",
+        ),
+        (
+            "$(echo $(sleep 1 &))",
+            "a command inside another can't end with &",
+        ),
         ("$(echo 'open)", "missing ' to close"),
         ("${}", "expected ${NAME}"),
         ("x = 1\ny = $(ls) +", "y = $(ls) +"),
@@ -526,6 +634,10 @@ try:
 except ShellError as e:
     print(e)
 try:
+    $(cd sub &)
+except ShellError as e:
+    print(e, os.getcwd() == ${HOME})
+try:
     $jobs
 except ShellError as e:
     print(e)
@@ -536,7 +648,7 @@ $(sleep 0.1 &)
     // No `[1] <pid>` for the background command: job numbers are for the interactive shell.
     assert_eq!(
         o.out,
-        "sub True True\nTrue\nTrue\ncd can't be used in a pipeline\njobs: no job control outside the interactive shell\n"
+        "sub True True\nTrue\nTrue\ncd can't be used in a pipeline\ncd can't run in the background True\njobs: no job control outside the interactive shell\n"
     );
 }
 

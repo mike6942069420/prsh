@@ -1,0 +1,53 @@
+# xdg-mime: its commands, then MIME types (those of the shared mime database) and applications
+# (their .desktop files) where they go, or a file for `query filetype`. xdg-settings is linked
+# to it: its commands, its properties (`xdg-settings --list`), then applications.
+import os
+
+def data_dirs():
+    home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return [home] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+
+def types():
+    found = []
+    for folder in data_dirs():
+        try:
+            found += open(os.path.join(folder, "mime", "types")).read().split()
+        except OSError:
+            pass
+    return found
+
+def applications():
+    found = []
+    for folder in data_dirs():
+        try:
+            found += [f for f in os.listdir(os.path.join(folder, "applications"))
+                      if f.endswith(".desktop")]
+        except OSError:
+            pass
+    return found
+
+def settings(args):
+    if not args:
+        return ["get", "check", "set", "--list", "--help", "--version"]
+    if len(args) == 1:
+        try:  # "  default-web-browser    Default web browser"
+            return [line.split()[0] for line in $(xdg-settings --list).splitlines()[1:]]
+        except ShellError:
+            return []
+    return applications() if args[0] in ("check", "set") else []
+
+def complete(words):
+    args = words[1:-1]
+    if os.path.basename(words[0]) == "xdg-settings":
+        return settings(args)
+    if words[-1].startswith("-"):
+        return ["--mode", "--novendor", "--help", "--manual", "--version"]
+    if not args:
+        return ["query", "default", "install", "uninstall"]
+    if args[0] == "query":
+        if len(args) == 1:
+            return ["filetype", "default"]
+        return None if args[1] == "filetype" else types()
+    if args[0] == "default":
+        return applications() if len(args) == 1 else types()
+    return ["user", "system"] if args[-1] == "--mode" else None  # install: an XML file

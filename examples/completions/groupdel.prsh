@@ -1,0 +1,33 @@
+# groupdel: groups, and its options. groupmod, newgrp, gpasswd and groupmems are linked to it:
+# they take users after -a, -d, -M... (a list: after its last comma), and groupmems its group
+# after -g.
+import os
+
+OPTIONS = {
+    "groupdel": "-f -h -P -R --force --help --prefix --root",
+    "groupmod": "-a -g -h -n -o -p -P -R -U --append --gid --help --new-name --non-unique "
+                "--password --prefix --root --users",
+    "newgrp": "-",
+    "gpasswd": "-a -A -d -h -M -Q -r -R --add --administrators --delete --help --members "
+               "--remove-password --restrict --root",
+    "groupmems": "-a -d -g -h -l -p -R --add --delete --group --help --list --purge --root",
+}
+USERS = ("-a", "-A", "-d", "-M", "-U", "--add", "--administrators", "--delete", "--members",
+         "--users")
+
+def names(database):
+    return [line.split(":")[0] for line in $(getent @database).splitlines()]
+
+def complete(words):
+    program, before, typed = os.path.basename(words[0]), words[-2], words[-1]
+    if program == "groupmems" and before in ("-g", "--group"):
+        return names("group")
+    if before in USERS:
+        head, comma, _ = typed.rpartition(",")
+        return [head + comma + user for user in names("passwd")]
+    if before in ("-g", "-n", "-p", "-P", "-R", "-Q", "--gid", "--new-name", "--password",
+                  "--prefix", "--root"):
+        return []
+    if typed.startswith("-"):
+        return OPTIONS.get(program, "").split()
+    return [] if program == "groupmems" else names("group")

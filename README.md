@@ -183,6 +183,7 @@ import, never cached in `__pycache__`.
 |---|---|
 | `$word` | run a command that has no arguments (no space after `$`) |
 | `$(...)` | run a command or pipeline |
+| `$?word`, `$?(...)` | run it and give whether it succeeded: `True` or `False` |
 | `${NAME}` | an environment variable: read it, set it with `${NAME} = value`, delete it with `${NAME} = None` |
 | `${0}`, `${1}`... | the script's name and arguments |
 | `@name`, `@(expr)` | inside a command: insert a Python value |
@@ -196,7 +197,6 @@ A `$word` ends at a space, at one of ``()[]{},:;'"#|&<>``, or before a method ca
 #!/usr/bin/env prsh
 # backup.prsh REPO: archives REPO's Python files in ~/backups, then pushes REPO.
 import sys
-from contextlib import suppress
 
 repo = ${1}                                          # the script's first argument
 ${TZ} = "UTC"                                        # set for the commands that follow
@@ -210,8 +210,7 @@ try:
     $(git -C @repo push)
 except ShellError as e:                              # a failed command raises ShellError
     print(f"push failed with status {e.code}", file=sys.stderr)
-with suppress(ShellError):
-    $(rm @(archive + ".old"))                        # @(expr); a failure that doesn't matter
+$?(rm @(archive + ".old"))                           # @(expr); $?: True or False, no ShellError
 print("done by", $whoami)                            # a command without arguments
 ```
 
@@ -224,12 +223,14 @@ print("done by", $whoami)                            # a command without argumen
    (`swaymsg -t subscribe`), use Python's `subprocess.Popen`.
 2. **Failure is an exception.** A command that exits with a non-zero status raises `ShellError`,
    which has `.code`, `.cmd` and `.out` (the captured output, if any). A script stops at the first
-   failure, and an interactive line stops where it failed. To allow a failure, use
-   `with suppress(ShellError): $(rm stale.lock)` (`from contextlib import suppress`), or
-   `try:` / `except ShellError as e:` to use `e.code`. Pipelines fail if any command fails. A
-   command killed because its reader stopped reading isn't a failure: `yes | head`, or
-   `prsh s.prsh | head`. Tracebacks show the lines you wrote, without Python's `^^^` column
-   markers.
+   failure, and an interactive line stops where it failed. To test a command instead, write `$?`.
+   It runs the command, with its output on the terminal, and gives `True` if it succeeded and
+   `False` if not: `if $?(grep -q x f):`, or `$?(rm stale.lock)` when a failure doesn't matter. A
+   command that can't start (not found, a redirection's missing file) still raises, and so does
+   Ctrl-C. For the status, use `try:` / `except ShellError as e:` and `e.code`. Pipelines fail if
+   any command fails. A command killed because its reader stopped reading isn't a failure:
+   `yes | head`, or `prsh s.prsh | head`. Tracebacks show the lines you wrote, without Python's
+   `^^^` column markers.
 3. **No word splitting.** An inserted value is always exactly one argument, even if it contains
    spaces. The only exception is a list or tuple, which gives one argument per element:
    `$(rm @files)`. `None` is an error. `bytes` are passed as they are. Other values are converted
@@ -249,18 +250,26 @@ print("done by", $whoami)                            # a command without argumen
   `ssh me@host`, `nix build .#pkg` and `a$b` stay literal. A word that starts with a literal `@`
   needs quotes: `curl -d '@data.json'`.
 - **Expansions:** `$word` and `$(...)` inside a command insert that command's output as one
-  argument. `~` is the home directory.
+  argument. `~` is the home directory. `$?` is only for Python code.
 - **Globs:** `*`, `?`, `[abc]` and `**`. `*` doesn't match dotfiles. A pattern that matches
   nothing is an error.
 - **Pipes and redirections:** `|`, `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`, and `<<< @text` (a Python
   string as stdin). `2>&1` sends stderr wherever stdout goes, whatever the order.
-- **Background:** a trailing `&` runs the command in the background. It's only allowed on a
-  command that is a statement on its own. The interactive shell shows its job number
-  (`[1] 4242`) for `fg`, and a script shows nothing.
+- **Background:** a trailing `&` runs the command in the background, with its output on the
+  terminal, and gives its job: `job = $(server &)`. `job.pid` is its process ID (a pipeline's
+  last command's, as bash's `$!`), and `job.running` tells whether it still runs.
+  `job.wait()` waits for it, and raises `ShellError` if it failed, as any command does.
+  `job.kill()` ends it. To run several at once: `jobs = [$(gzip @f &) for f in files]`, then
+  `job.wait()` for each. A job that nothing waits for still runs, even after the script ends. At
+  the prompt, a job shows its number for `fg`: `[1] 4242`. A command inside another command
+  can't end with `&`.
 - **Not supported, on purpose:** `;`, `&&` and `||` (use separate `$()` lines, which already stop
-  at a failure, and `try`), heredocs, brace expansion, and `FOO=1 cmd` (use `$(env FOO=1 cmd)`).
+  at a failure, and `if not $?(...)`), heredocs, brace expansion, and `FOO=1 cmd` (use
+  `$(env FOO=1 cmd)`).
 
 ### Builtins
+
+They run inside prsh, so they can't be used in a pipeline or end with `&`.
 
 - **`cd`:** `cd` alone goes home, `cd -` goes to the previous directory. It updates `PWD` and
   `OLDPWD`.
@@ -279,7 +288,9 @@ print("done by", $whoami)                            # a command without argumen
   one-line block like `for f in $ls.splitlines(): print(f)`. It adds a line instead, after the
   cursor's and indented automatically, when the input isn't finished: an open bracket or quote, a
   line ending with `:`, or an indented line inside a block. An empty line runs the block, typed or
-  recalled from history. Pasted text is inserted as it is, and runs on Enter.
+  recalled from history. Pasted text is inserted as it is, and runs on Enter. As in Python's
+  prompt, each line that is an expression shows its value, in a paste too: `2 + 2` shows `4`, and
+  `$(cmd &)` its job, `[1] 4242`.
 - **Shell mode:** on at start, it starts each new line as `$()` with the cursor inside, for a
   command. The space that ends the prompt is then a red dot. Ctrl-X switches it, and the cursor's
   line with it, trimmed (keeping its indentation in a block). A line that is one command (`$(` and
@@ -302,7 +313,8 @@ its options after `prsh`. As in bash, a word of a command (`@name` included) get
 once completed, unless it ends with `/` (a folder), `=` or `:` (`host:` for scp). Python names
 elsewhere get nothing.
 With several choices, Tab completes what they share and lists them, sorted, with files colored as
-`ls` does (from `LS_COLORS`). The arrow keys move through the list, and Enter takes one.
+`ls` does (from `LS_COLORS`). The arrow keys move through the list, and Enter takes one. Esc
+closes it, and Ctrl-G closes it and gives back the line as it was before Tab.
 
 ### Completion files
 
@@ -336,9 +348,10 @@ def complete(words):
   failure still raises `ShellError`), and they aren't shown by `-x`.
 
 `--no-completions` loads none. The [`examples/completions`](examples/completions) folder has
-files for about 250 programs, from ls, find and scp to apt, pip, tmux and terraform. Many share
+files for about 830 programs, from ls, find and scp to apt, pip, tmux and terraform. Many share
 one file, linked under their names as in bash-completion: `ls.prsh` reads the options of most
-programs from their `--help`, and `docker.prsh` asks any program written with Go's cobra library.
+programs from their `--help`, and `docker.prsh` asks any program written with Go's cobra library
+(`ansible.prsh`, `flask.prsh` and `sops.prsh` do the same for argcomplete, click and urfave/cli).
 
 ### Configuration
 
@@ -421,7 +434,7 @@ Python's speed: several times faster than bash and zsh.
 
 | Shell | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| **prsh 0.7** | **12 ms** | **348 ms** | **23 ms** | **29 ms** | **13 MiB** |
+| **prsh 0.8** | **13 ms** | **357 ms** | **23 ms** | **28 ms** | **14 MiB** |
 | dash 0.5.13 | 0.6 ms | 353 ms | 96 ms | 103 ms | 3.2 MiB |
 | bash 5.3 | 1.7 ms | 535 ms | 146 ms | 464 ms | 4.3 MiB |
 | zsh 5.9 | 1.9 ms | 500 ms | 60 ms | 365 ms | 4.2 MiB |
@@ -439,11 +452,37 @@ Python's speed: several times faster than bash and zsh.
 
 Each time is a whole run, startup included, and the mean of 5 to 40 runs with
 [hyperfine](https://github.com/sharkdp/hyperfine) 2.0. They were measured on an AMD Ryzen AI 9 HX
-370 laptop on AC power, under NixOS, with nixpkgs' version of each shell, on 2026-12-20. Python
-isn't a shell: it is the same work in plain `python3`, with `subprocess` for the commands.
+370 laptop on AC power, under NixOS, with nixpkgs' version of each shell, on 2026-12-20 (prsh
+0.8 on 2026-12-21). Python isn't a shell: it is the same work in plain `python3`, with
+`subprocess` for the commands.
 
 Startup is where prsh loses: about 10 ms more than bash, which is Python starting. You won't
 notice it at a prompt, but a prsh script that another program runs thousands of times will.
+
+Every release since 0.1 measures the same, within noise: nearly all of the time is Python's and
+the kernel's.
+
+<details>
+<summary>Every version</summary>
+
+Each built from its tag with `nix build`, with the same Python 3.14, and measured on 2026-12-21 as
+above.
+
+| Version | Startup | 1,000 commands | Loop | Output | Memory |
+|---|--:|--:|--:|--:|--:|
+| 0.8.0 | 12.7 ms | 357 ms | 23.3 ms | 27.7 ms | 13.6 MiB |
+| 0.7.1 | 12.2 ms | 370 ms | 23.3 ms | 27.6 ms | 13.5 MiB |
+| 0.7.0 | 12.1 ms | 384 ms | 22.0 ms | 28.3 ms | 13.5 MiB |
+| 0.6.0 | 12.3 ms | 367 ms | 22.2 ms | 28.8 ms | 13.3 MiB |
+| 0.5.0 | 11.8 ms | 371 ms | 22.9 ms | 27.7 ms | 13.3 MiB |
+| 0.4.1 | 12.4 ms | 384 ms | 22.7 ms | 27.1 ms | 13.1 MiB |
+| 0.4.0 | 11.9 ms | 371 ms | 23.0 ms | 27.6 ms | 13.3 MiB |
+| 0.3.0 | 12.0 ms | 371 ms | 22.1 ms | 27.7 ms | 13.5 MiB |
+| 0.2.1 | 11.7 ms | 379 ms | 22.7 ms | 27.6 ms | 13.3 MiB |
+| 0.2.0 | 11.6 ms | 371 ms | 22.1 ms | 27.9 ms | 13.3 MiB |
+| 0.1.0 | 11.6 ms | 382 ms | 22.1 ms | 28.0 ms | 13.3 MiB |
+
+</details>
 
 <details>
 <summary>How to reproduce</summary>
@@ -526,10 +565,10 @@ print (^seq 200000 | lines | into int | math sum)
 
 ## Project status
 
-Version 0.7. See the [changelog](CHANGELOG.md) for what changed.
+Version 0.8. See the [changelog](CHANGELOG.md) for what changed.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
-  commands, failures as exceptions.
+  jobs, failures as exceptions or as `True` / `False`.
 - [x] Scripts, `-c` and stdin, with tracebacks that show your own lines, and `--check` and
   `--translate` for build checks and linters.
 - [x] The interactive shell: multi-line blocks, completion, history, Ctrl-R, shell mode, job

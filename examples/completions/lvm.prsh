@@ -1,0 +1,46 @@
+# lvm: the logical volumes (as /dev/group/volume), volume groups and physical volumes a command
+# acts on, read with lsblk, which needs no root (inactive ones are missing), and its options, read
+# from its --help. lvcreate, vgs, pvmove... are linked to it: the start of their name says what
+# they take. lvm itself takes one of them first (`lvm help` lists them).
+import os, re
+
+HELPS = {}  # program -> its help, read once
+
+def read(*command):
+    if command not in HELPS:
+        try:
+            HELPS[command] = $(@command 2>&1)
+        except ShellError as e:
+            HELPS[command] = e.out or ""
+    return HELPS[command]
+
+def devices():  # [(name, type, file system)]
+    try:
+        out = $(lsblk -lnpo NAME,TYPE,FSTYPE)
+    except ShellError:
+        return []
+    return [(line.split() + ["", ""])[:3] for line in out.splitlines()]
+
+def volumes():  # [(group, volume)]: the device mapper's name is group-volume, - written --
+    return [tuple(part.replace("--", "-") for part in re.split(r"(?<!-)-(?!-)", name[12:], 1))
+            for name, kind, _ in devices() if kind == "lvm" and name.startswith("/dev/mapper/")]
+
+def complete(words):
+    name = os.path.basename(words[0])
+    if name == "lvm":
+        if len(words) == 2:
+            return re.findall(r"(?m)^  ([a-z]\w*) ", read("lvm", "help"))
+        return complete(words[1:])
+    if words[-1].startswith("-"):  # "-L|--size Size", "[ -A|--autobackup y|n ]"
+        return sorted(set(re.findall(r"(?<![\w-])--?[a-zA-Z][\w-]*", read(name, "--help"))))
+    operands = [w for w in words[1:-1] if not w.startswith("-")]
+    if name == "pvcreate" or name in ("vgcreate", "vgextend") and operands:
+        return [n for n, kind, _ in devices() if kind != "lvm"]  # disks and partitions
+    if name.startswith("pv") or name == "vgreduce" and operands:
+        return [n for n, _, fs in devices() if fs == "LVM2_member"]  # physical volumes
+    if name == "vgcreate" or name == "vgrename" and operands:
+        return []  # a new name
+    groups = sorted({group for group, _ in volumes()})
+    if name.startswith("vg") or name == "lvcreate":
+        return groups
+    return [f"/dev/{group}/{volume}" for group, volume in volumes()] + groups

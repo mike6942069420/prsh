@@ -1,0 +1,27 @@
+# lpr: printers after -P (from `lpstat -a`), its options, otherwise files. lp (its printer after
+# -d), lpq, lprm and cancel are linked to it: the last two take jobs (from `lpstat -o`).
+import os
+
+OPTIONS = {
+    "lpr": "-# -C -E -H -J -l -m -o -P -p -q -r -T -U -h",
+    "lp": "-c -d -E -H -h -i -m -n -o -P -q -s -t -U",
+    "lpq": "-a -E -h -l -P -U",
+    "lprm": "-E -h -P -U",
+    "cancel": "-a -E -h -U -u -x",
+}
+
+def first_words(*command):
+    try:
+        return [line.split()[0] for line in $(@command).splitlines() if line.strip()]
+    except ShellError:
+        return []
+
+def complete(words):
+    program, before, typed = os.path.basename(words[0]), words[-2], words[-1]
+    if before in ("-P", "-d") and program != "cancel":
+        return first_words("lpstat", "-a")  # "printer accepting requests since..."
+    if typed.startswith("-"):
+        return OPTIONS.get(program, "").split()
+    if program in ("cancel", "lprm"):
+        return first_words("lpstat", "-o")  # "printer-12 user 1024 date"
+    return [] if program == "lpq" else None

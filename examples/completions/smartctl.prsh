@@ -1,0 +1,27 @@
+# smartctl: disks and partitions (from lsblk), and its options, read from its --help. This file
+# works for any command that takes a disk or a partition, and badblocks, tune2fs, e2label,
+# hdparm, eject... are linked to it.
+import re
+
+HELPS = {}  # program -> its options, read once
+
+def options(program):
+    if program not in HELPS:
+        try:
+            text = $(@program --help 2>&1)
+        except ShellError as e:  # some print their help and fail
+            text = e.out or ""
+        HELPS[program] = []
+        for line in text.splitlines():  # "  -c, --count <n>   stop after...": 2 spaces end it
+            if line.lstrip().startswith("-"):
+                before = line.strip().split("  ")[0]
+                HELPS[program] += re.findall(r"(?<![\w-])--?\w(?:[\w-]*\w)?", before)
+    return HELPS[program]
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return options(words[0])
+    try:
+        return $(lsblk -lnpo NAME).splitlines()
+    except ShellError:
+        return []

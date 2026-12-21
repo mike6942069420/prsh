@@ -1,7 +1,22 @@
-# ping: host names, from ~/.ssh/config, ~/.ssh/known_hosts and /etc/hosts. This file works for
-# any command whose argument is a host, and traceroute, mtr, host, dig (@server too), whois, nc,
-# telnet, mosh, sftp, ssh-copy-id... are linked to it.
+# ping: host names, from ~/.ssh/config, ~/.ssh/known_hosts and /etc/hosts, and after - the
+# options its --help lists. This file works for any command whose argument is a host, and
+# traceroute, mtr, dig (@server too), whois, nc, mosh, nmap, iperf3... are linked to it.
 import os, re
+
+HELPS = {}  # program -> its options, read once
+
+def options(program):
+    if program not in HELPS:
+        try:
+            text = $(@program --help 2>&1)
+        except ShellError as e:  # some print their help and fail
+            text = e.out or ""
+        HELPS[program] = []
+        for line in text.splitlines():  # "  -c, --count <n>   stop after...": 2 spaces end it
+            if line.lstrip().startswith("-"):
+                before = line.strip().split("  ")[0]
+                HELPS[program] += re.findall(r"(?<![\w-])--?\w(?:[\w-]*\w)?", before)
+    return HELPS[program]
 
 def hosts():
     found = []
@@ -27,6 +42,8 @@ def hosts():
     return found
 
 def complete(words):
+    if words[-1].startswith("-"):
+        return options(words[0])
     # "user@host" (mosh, sftp), "@server" (dig)
     user, at, _ = words[-1].rpartition("@")
     return [user + at + h for h in hosts()]

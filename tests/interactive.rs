@@ -358,11 +358,60 @@ fn ctrl_c_and_ctrl_z() {
     p.line("$fg");
     p.line("print('back' + ' again')");
     p.expect("back again");
+    // A pipeline stopped after one of its commands failed still fails once resumed, and the
+    // error names that command.
+    p.line("$(false | sleep 1)");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("[1] stopped  false | sleep 1");
+    p.line("$fg");
+    p.expect("ShellError: 'false' exited with status 1");
+    // A job stopped again keeps its number.
+    p.line("$(sleep 30)");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("[1] stopped  sleep 30\n");
+    p.line("$(sleep 31)");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("[2] stopped  sleep 31\n");
+    p.line("$(fg 1)");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("[1] stopped  sleep 30\n");
+    p.line("$fg"); // the last one stopped
+    p.expect("sleep 30\n");
+    p.pause(300);
+    p.send_now("\x03");
+    p.expect("^C\n[tester@");
+    p.line("$fg");
+    p.expect("sleep 31\n");
+    p.pause(300);
+    p.send_now("\x03");
+    p.expect("^C\n[tester@");
+    p.line("print('jobs:', repr($jobs))");
+    p.expect("jobs: ''\n");
     p.line("$(sleep 0.2 &)");
     p.expect("[1] ");
     p.pause(500);
-    p.line("");
+    p.send("\r"); // its prompt, or the one before it, says it's done
     p.expect("[1] done  sleep 0.2 &");
+    // `$?` shows its value at the prompt. Ctrl-Z doesn't stop it: its value is waited for.
+    p.line("$?(false)");
+    p.expect("False\n");
+    p.line("print('ok:', $?(sleep 1))");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("ok: True\n");
+    // A job's value shows its number. It can be waited for after it is reported done.
+    p.line("j = $(sh -c 'sleep 0.5; exit 5' &)");
+    p.line("print('repr:', repr(j) == f'[1] {j.pid}')");
+    p.expect("repr: True\n");
+    p.pause(700);
+    p.send("\r");
+    p.expect("[1] done  sh -c 'sleep 0.5; exit 5' &");
+    p.line("j.wait()");
+    p.expect("ShellError: 'sh -c sleep 0.5; exit 5' exited with status 5");
     // A prsh whose output is captured isn't interactive: it reads a script from the terminal.
     p.line(&format!("x = $({})", env!("CARGO_BIN_EXE_prsh")));
     p.send_now("print(41 + 1)\r");
@@ -542,7 +591,11 @@ fn reverse_search() {
     // Enter takes the match into the line; the next Enter runs it.
     p.send("\x12al");
     p.expect("(search: al) print('al' + 'pha')");
-    p.send("\r\r");
+    p.send("\r");
+    p.expect(":~]@ print('al' + 'pha')");
+    p.pause(300);
+    assert!(!p.out.contains("alpha"), "Enter ran the match: {}", p.out);
+    p.send("\r");
     p.expect("alpha");
     // Ctrl-R again goes to older matches, skipping one equal to the current match.
     p.send("\x12print");
@@ -611,6 +664,19 @@ fn blocks_and_paste() {
     p.send("\r");
     p.expect("pasted 1");
     p.expect("done");
+    // Each line of a paste shows its value, as when typed one by one.
+    p.send("\x1b[200~6 * 7\n'x' * 3\nNone\x1b[201~");
+    p.pause(200);
+    p.send("\r");
+    p.expect("42\n'xxx'\n[tester@");
+    // A syntax error stops the whole paste before it runs, and names its line.
+    p.send("\x1b[200~print('fir' + 'st')\nx = = 1\x1b[201~");
+    p.pause(200);
+    p.send("\r");
+    p.expect("File \"<stdin>\", line 2\n    x = = 1\n");
+    p.line("print('after' + ' the error')");
+    p.expect("after the error");
+    assert!(!p.out.contains("\nfirst\n"), "{}", p.out);
     p.send("\x04");
     let home = p.home.clone();
     assert_eq!(p.exit_code(), 0);
@@ -854,6 +920,151 @@ def complete(words):
     assert_eq!(p.exit_code(), 0);
 }
 
+/// The example completion files that serve many programs, each copied under the name of a fake
+/// program that answers as real ones do (and checks how it was asked).
+#[test]
+fn example_completions() {
+    let example = |name: &str| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/completions");
+        std::fs::read_to_string(path.join(format!("{name}.prsh"))).unwrap()
+    };
+    let programs = [
+        // ls: options and commands from --help, then those of the command.
+        (
+            "ls",
+            "helpy",
+            r#"case "$*" in
+  --help) printf 'Usage: helpy <COMMAND>\n\nCommands:\n  build  Build it\n  serve  Serve it\n\nOptions:\n  -v, --verbose  More\n' ;;
+  "build --help") printf 'Options:\n      --release  Optimize\n' ;;
+esac"#,
+        ),
+        // ls: "Available subcommands:", as svn's.
+        (
+            "ls",
+            "subby",
+            r#"[ "$1" = --help ] && printf 'usage: subby <subcommand>\n\nAvailable subcommands:\n   add\n   blame (praise, ann)\n'"#,
+        ),
+        // docker: cobra's `__complete`, its last line a directive (4: no files).
+        (
+            "docker",
+            "cobby",
+            r#"[ "$1" = __complete ] || exit 1
+case "$*" in
+  "__complete run --na") printf -- '--name\tAssign a name\n--network\n:4\n' ;;
+  *) printf ':0\n' ;;
+esac"#,
+        ),
+        // terraform: COMP_LINE and COMP_POINT, and the program, the word and the one before.
+        (
+            "terraform",
+            "compy",
+            r#"[ "$COMP_LINE" = "compy pl" ] && [ "$COMP_POINT" = 8 ] && [ "$*" = "compy pl compy" ] && echo plan"#,
+        ),
+        // ansible: argcomplete writes to the file it is given, "\v" between words, and a space
+        // after a word alone. Run otherwise, it would leave a file.
+        (
+            "ansible",
+            "argy",
+            r#"[ "$_ARGCOMPLETE" = 1 ] || { touch ran; exit; }
+case "$COMP_LINE" in
+  "argy --ses") printf -- '--session ' > "$_ARGCOMPLETE_STDOUT_FILENAME" ;;
+  "argy --") printf -- '--session\v--format' > "$_ARGCOMPLETE_STDOUT_FILENAME" ;;
+esac"#,
+        ),
+        // flask: click's _NAME_COMPLETE (the name in capitals, - as _), COMP_WORDS and COMP_CWORD.
+        (
+            "flask",
+            "click-y",
+            r#"[ "$_CLICK_Y_COMPLETE" = bash_complete ] || { touch ran; exit; }
+case "$COMP_CWORD $COMP_WORDS" in
+  "1 click-y ru") printf 'plain,run\nplain,rule\n' ;;
+  "1 click-y run") printf 'plain,run\n' ;;
+  "2 click-y run stu") printf 'file,\n' ;;
+esac"#,
+        ),
+        // sops: urfave/cli prints its words after --generate-bash-completion.
+        (
+            "sops",
+            "urfy",
+            r#"case "$*" in
+  --generate-bash-completion) printf 'decrypt\nencrypt\n' ;;
+  "--verb --generate-bash-completion") printf -- '--verbose\n' ;;
+  *) exit 1 ;;
+esac"#,
+        ),
+        // ping: hosts, and options from --help.
+        (
+            "ping",
+            "pingy",
+            r#"printf 'Usage: pingy <host>\n\nOptions:\n  -c, --count <n>   stop after <n> replies\n'"#,
+        ),
+    ];
+    let mut files: Vec<(String, String)> = vec![
+        ("stuff.txt".into(), String::new()),
+        (".ssh/config".into(), "Host myserver\n".into()),
+        // python: modules for pydoc, asked to the python of the same name.
+        (
+            "share/prsh/completions/pydoc3.prsh".into(),
+            example("python"),
+        ),
+    ];
+    for (file, program, script) in programs {
+        files.push((
+            format!("share/prsh/completions/{program}.prsh"),
+            example(file),
+        ));
+        files.push((format!("bin/{program}"), format!("#!/bin/sh\n{script}\n")));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(f, t)| (f.as_str(), t.as_str()))
+        .collect();
+    let mut p = Pty::spawn("example_completions", &files, &[]);
+    for (_, program, _) in programs {
+        let bin = p.home.join("bin").join(program);
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    p.ready();
+    let clear = "\x15\x0b";
+    // Each typed line, then the line once Tab has completed its last word.
+    for (typed, completed) in [
+        ("$(helpy bu", "$(helpy build "),
+        ("$(helpy build --rel", "$(helpy build --release "),
+        ("$(helpy --verb", "$(helpy --verbose "),
+        ("$(subby bl", "$(subby blame "),
+        ("$(cobby run --na", "$(cobby run --name "),
+        ("$(cobby cp stu", "$(cobby cp stuff.txt "), // no word and no 4: files
+        ("$(compy pl", "$(compy plan "),
+        ("$(argy --ses", "$(argy --session "),
+        ("$(argy stu", "$(argy stuff.txt "), // nothing: files
+        ("$(click-y run", "$(click-y run "),
+        ("$(click-y run stu", "$(click-y run stuff.txt "), // "file,"
+        ("$(urfy de", "$(urfy decrypt "),
+        ("$(urfy --verb", "$(urfy --verbose "),
+        ("$(urfy stu", "$(urfy stuff.txt "), // none starts so: files
+        ("$(pingy --cou", "$(pingy --count "),
+        ("$(pingy mys", "$(pingy myserver "),
+        ("$(pydoc3 json.dec", "$(pydoc3 json.decoder "),
+    ] {
+        p.send(&format!("{typed}\t"));
+        p.expect(&format!(":~]@ {completed}"));
+        p.send(clear);
+    }
+    // Several words: Tab lists them.
+    p.send("$(click-y ru\t");
+    p.expect("rule");
+    p.send(&format!("\x07{clear}")); // Ctrl-G closes the list
+    p.send("$(argy --\t");
+    p.expect("--format");
+    p.send(&format!("\x07{clear}")); // Ctrl-G closes the list
+    p.send("print('d' + 'one')\r");
+    p.expect("done\n");
+    assert!(
+        !p.home.join("ran").exists(),
+        "a program ran instead of completing"
+    );
+}
+
 /// Ctrl-Z while a completion file's command runs stays a key: it doesn't stop the command, which
 /// would hang the shell. Checked in a prsh started from prsh: a terminal's first shell is alone in
 /// its session, where the kernel drops Ctrl-Z anyway.
@@ -1029,12 +1240,14 @@ fn shell_mode() {
     p.expect(":~]@•print('p' + 'y')");
     p.send("\r");
     p.expect("py\n");
-    // Ctrl-X does nothing during Ctrl-R, and closes the completion menu.
-    keys(&mut p, &["\x12print"]);
-    p.send("\x18");
-    p.pause(100);
-    keys(&mut p, &["\x07", "echo still\r"]);
+    // During Ctrl-R, Ctrl-X leaves the search, as Esc does, and switches the line typed before it.
+    keys(&mut p, &["echo still", "\x12print"]);
+    p.expect("(search: print) print('p' + 'y')");
+    keys(&mut p, &["\x18"]);
+    p.expect(":~]@ echo still");
+    keys(&mut p, &["\x18", "\r"]);
     p.expect(":~]@•$(echo still)\nstill\n");
+    // Ctrl-X closes the completion menu.
     keys(&mut p, &["ls pa\t", "\x18", "\x18", "X"]);
     p.expect(":~]@•$(ls pair_X)");
     assert!(
@@ -1042,9 +1255,17 @@ fn shell_mode() {
         "X went to the menu: {}",
         p.out
     );
+    // So does Ctrl-G, which also gives back the line as it was before Tab.
+    keys(&mut p, &["\x7f\x7f\x7f\x7f\x7f\x7fpa\t", "\x07", "Y"]);
+    p.expect(":~]@•$(ls paY)");
+    assert!(
+        !p.out.contains("NO RECORDS FOUND"),
+        "Y went to the menu: {}",
+        p.out
+    );
     // Back, and the next line starts empty.
     keys(&mut p, &["\x18"]);
-    p.expect(":~]@ ls pair_X");
+    p.expect(":~]@ ls paY");
     p.send("\x15print(3)\r");
     p.expect(":~]@ print(3)\n3\n");
     p.send("print(5)\r");

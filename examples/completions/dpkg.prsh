@@ -1,0 +1,31 @@
+# dpkg: installed packages (from dpkg-query) after the actions on them (-r, -P, -L, -s...),
+# otherwise its options, read from its --help, and files (a .deb after -i). dpkg-query and
+# dpkg-reconfigure, which take installed packages, are linked to it.
+import os, re
+
+INSTALLED = {"-r", "-P", "-L", "-s", "-V", "-W", "-p", "--remove", "--purge", "--listfiles",
+             "--status", "--verify", "--show", "--print-avail", "--configure"}
+HELPS = {}  # program -> its options, read once
+
+def options(program):
+    if program not in HELPS:
+        try:
+            text = $(@program --help 2>&1)
+        except ShellError as e:  # some print their help and fail
+            text = e.out or ""
+        HELPS[program] = []
+        for line in text.splitlines():  # "  -i|--install  <.deb file>...": 2 spaces end it
+            if line.lstrip().startswith("-"):
+                before = line.strip().split("  ")[0]
+                HELPS[program] += re.findall(r"(?<![\w-])--?\w(?:[\w-]*\w)?", before)
+    return HELPS[program]
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return options(words[0])
+    if os.path.basename(words[0]) == "dpkg-reconfigure" or INSTALLED & set(words[1:-1]):
+        try:
+            return $(dpkg-query -W -f '${Package}\n').splitlines()
+        except ShellError:
+            return []
+    return None

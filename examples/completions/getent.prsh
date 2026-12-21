@@ -1,0 +1,21 @@
+# getent: its databases, then the keys of the one given (users for passwd, names for hosts...),
+# and its options.
+
+DATABASES = """
+    ahosts ahostsv4 ahostsv6 aliases ethers group gshadow hosts initgroups netgroup networks
+    passwd protocols rpc services shadow
+""".split()
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-i", "-s", "--no-idn", "--service=", "--help", "--version"]
+    given = [w for w in words[1:-1] if not w.startswith("-")]
+    if not given:
+        return DATABASES
+    try:
+        lines = $(getent @(given[0])).splitlines()
+    except ShellError:
+        return []
+    if given[0].endswith("hosts"):  # the address, then its names
+        return [name for line in lines for name in line.split()[1:]]
+    return [line.replace(":", " ").split()[0] for line in lines if line.strip()]

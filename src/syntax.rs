@@ -1,7 +1,8 @@
 //! Source rewriting and shell parsing.
 //!
 //! `translate` turns prsh code into plain Python, keeping every line on the same line:
-//! - `$word` / `$(...)` become `__prsh_sh__(mode, "shell text", slot, slot, ...)`
+//! - `$word` / `$(...)` (and `$?word` / `$?(...)`) become
+//!   `__prsh_sh__(mode, "shell text", slot, slot, ...)`
 //! - `${NAME}` becomes `__prsh_env__["NAME"]`
 //!
 //! The shell text is parsed twice by the same parser (`Sc::shell`): once here, to find where
@@ -11,7 +12,8 @@
 
 pub const RUN: u8 = 0; // statement on its own: output goes to the terminal
 pub const CAPTURE: u8 = 1; // value is used: stdout is returned as a str
-pub const BACKGROUND: u8 = 2; // statement ending with &
+pub const BACKGROUND: u8 = 2; // ending with &: returns the job
+pub const STATUS: u8 = 3; // `$?`: returns whether it succeeded
 
 #[derive(Debug)]
 pub struct SynErr {
@@ -76,7 +78,7 @@ pub fn command(src: &str) -> Option<(&str, usize)> {
     }
     let word = src
         .strip_prefix('$')
-        .filter(|w| !w.is_empty() && !w.starts_with(['(', '{']))?;
+        .filter(|w| !w.is_empty() && !w.starts_with(['(', '{', '?']))?;
     let (mut depth, mut quote) = (0, 0);
     for c in word.bytes() {
         match c {
@@ -348,26 +350,28 @@ impl<'a> Sc<'a> {
 
     /// A `$` in Python code. Returns the position after the construct and its Python code.
     fn dollar(&self, i: usize, stmt: bool) -> Res<(usize, String)> {
-        let (text, slots, pipeline, end) = match self.at(i + 1) {
+        let status = self.at(i + 1) == b'?';
+        let d = i + usize::from(status); // the end of `$` or `$?`
+        let (text, slots, pipeline, end) = match self.at(d + 1) {
             b'(' => {
-                let (p, slots, text_end, after) = self.shell(i + 2, true)?;
-                (&self.s[i + 2..text_end], slots, p, after)
+                let (p, slots, text_end, after) = self.shell(d + 2, true)?;
+                (&self.s[d + 2..text_end], slots, p, after)
             }
-            b'{' => return self.env(i),
+            b'{' if !status => return self.env(i),
             c if c != 0 && !ends_py_word(c) => {
-                let j = (i + 1..self.b.len())
+                let j = (d + 1..self.b.len())
                     .find(|&j| ends_py_word(self.b[j]) || self.method_call(j))
                     .unwrap_or(self.b.len());
-                let text = &self.s[i + 1..j];
-                let (p, slots) = sub_shell(text, i + 1)?;
+                let text = &self.s[d + 1..j];
+                let (p, slots) = sub_shell(text, d + 1)?;
                 (text, slots, p, j)
             }
             _ => {
-                return self.err(
-                    "expected a command after $ (use $(...) when it has spaces)",
-                    i,
-                    false,
+                let sigil = &self.s[i..=d];
+                let msg = format!(
+                    "expected a command after {sigil} (use {sigil}(...) when it has spaces)"
                 );
+                return self.err(&msg, i, false);
             }
         };
         // A statement on its own: nothing but spaces or a comment until the end of the statement.
@@ -376,17 +380,14 @@ impl<'a> Sc<'a> {
             k += 1;
         }
         let alone = stmt && (self.eof(k) || matches!(self.b[k], b'\n' | b'#' | b';'));
-        let mode = match (alone, pipeline.background) {
-            (true, false) => RUN,
-            (true, true) => BACKGROUND,
-            (false, false) => CAPTURE,
-            (false, true) => {
-                return self.err(
-                    "& is only allowed on a command that is a statement on its own",
-                    i,
-                    false,
-                );
+        let mode = match (status, pipeline.background) {
+            (true, true) => {
+                return self.err("$? waits for the command: it can't end with &", i, false);
             }
+            (true, false) => STATUS,
+            (false, true) => BACKGROUND,
+            (false, false) if alone => RUN,
+            (false, false) => CAPTURE,
         };
         Ok((end, sh_call(mode, text, &slots)))
     }
@@ -588,6 +589,9 @@ impl<'a> Sc<'a> {
                 b'$' if i == start && matches!(self.at(i + 1), b'(' | b'{') => {
                     i = self.sh_dollar(i, &mut parts, slots)?;
                 }
+                b'$' if i == start && self.at(i + 1) == b'?' => {
+                    return self.err("$? is only for Python code, as in `if $?(cmd):`", i, false);
+                }
                 b'$' if i == start && !self.eof(i + 1) && !is_term(self.b[i + 1]) => {
                     // `$word`: a nested command
                     let j = (i + 1..self.b.len())
@@ -624,11 +628,7 @@ impl<'a> Sc<'a> {
         }
         let (p, nested, text_end, after) = self.shell(i + 2, true)?;
         if p.background {
-            return self.err(
-                "& is only allowed on a command that is a statement on its own",
-                i,
-                false,
-            );
+            return self.err("a command inside another can't end with &", i, false);
         }
         slots.push(sh_call(CAPTURE, &self.s[i + 2..text_end], &nested));
         parts.push(Part::Slot(slots.len() - 1));
@@ -752,6 +752,8 @@ mod tests {
             "$ ls",
             "$(ls",
             " $(ls)",
+            "$?(ls)",
+            "$?ls",
         ] {
             assert_eq!(command(src), None, "{src}");
         }
@@ -804,7 +806,35 @@ mod tests {
         assert_eq!(tr("$./run.sh"), r#"__prsh_sh__(0, "./run.sh")"#);
         assert_eq!(tr("$a.out.strip()"), r#"__prsh_sh__(1, "a.out").strip()"#);
         assert_eq!(tr("$(sleep 5 &)"), r#"__prsh_sh__(2, "sleep 5 &")"#);
-        assert!(translate("x = $(sleep 5 &)").is_err());
+        assert_eq!(tr("j = $(sleep 5 &)"), r#"j = __prsh_sh__(2, "sleep 5 &")"#);
+    }
+
+    #[test]
+    fn success_as_a_bool() {
+        // `$?` gives mode 3, as a statement or a value.
+        assert_eq!(tr("$?(rm f)"), r#"__prsh_sh__(3, "rm f")"#);
+        assert_eq!(
+            tr("if $?(grep -q x @f):"),
+            r#"if __prsh_sh__(3, "grep -q x @f", f):"#
+        );
+        assert_eq!(tr("ok = $?true"), r#"ok = __prsh_sh__(3, "true")"#);
+        assert_eq!(tr("$?make.real"), r#"__prsh_sh__(3, "make.real")"#);
+        // Inside a command, it's an error: bash's `$?` (the last status) has no meaning there.
+        assert_eq!(
+            tr("$(echo 'a$?' a$?b)"),
+            r#"__prsh_sh__(0, "echo 'a$?' a$?b")"#
+        );
+        for src in [
+            "$?(sleep 5 &)",
+            "$?",
+            "$? ls",
+            "$?{HOME}",
+            "$?()",
+            "$(echo $?)",
+            "$(a $?(b))",
+        ] {
+            assert!(translate(src).is_err(), "{src}");
+        }
     }
 
     #[test]

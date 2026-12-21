@@ -1,0 +1,40 @@
+# xrandr: the screen's outputs after --output, --left-of, --same-as..., the modes of that output
+# after --mode (both read from `xrandr -q`), the values of --rotate and --reflect, and its
+# options.
+
+OPTIONS = """
+    --above --addmode --auto --below --brightness --crtc --current --delmode --delmonitor --dpi
+    --fb --gamma --left-of --listactivemonitors --listmonitors --listproviders --mode --newmode
+    --noprimary --off --orientation --output --panning --pos --preferred --primary --query --rate
+    --reflect --right-of --rmmode --rotate --same-as --scale --scale-from --set --setmonitor
+    --setprovideroffloadsink --setprovideroutputsource --size --transform --verbose --help
+    --version
+""".split()
+
+def screen():  # {output: [modes]}: "eDP-1 connected ...", then "   3200x2000  119.97 +"
+    found, output = {}, None
+    try:
+        lines = $(xrandr -q).splitlines()
+    except ShellError:
+        return {}
+    for line in lines:
+        if line.startswith(" ") and output:
+            found[output].append(line.split()[0])
+        elif not line.startswith(("Screen", " ")):
+            output = line.split()[0]
+            found[output] = []
+    return found
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("--output", "--left-of", "--right-of", "--above", "--below", "--same-as",
+                  "--addmode", "--delmode"):
+        return list(screen())
+    if before == "--mode":
+        outputs = [w for option, w in zip(words, words[1:-1]) if option == "--output"]
+        return screen().get(outputs[-1], []) if outputs else []
+    if before == "--rotate":
+        return ["normal", "left", "right", "inverted"]
+    if before == "--reflect":
+        return ["normal", "x", "y", "xy"]
+    return OPTIONS if typed.startswith("-") else []

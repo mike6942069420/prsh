@@ -1,0 +1,8 @@
+# crontab: users after -u, its options, otherwise a file to install.
+
+def complete(words):
+    if words[-2] == "-u":
+        return [line.split(":")[0] for line in $(getent passwd).splitlines()]
+    if words[-1].startswith("-"):
+        return ["-e", "-i", "-l", "-r", "-u"]
+    return None

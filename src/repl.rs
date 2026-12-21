@@ -69,18 +69,18 @@ pub fn run(rc: bool) -> i32 {
             ReedlineEvent::Menu("completion".into()),
         ]),
     );
-    // Enter goes to `enter`, unless it takes a completion, or a Ctrl-R match (during the search
-    // `Multiple` doesn't apply).
+    // Enter goes to `enter`, unless it takes a completion, or a Ctrl-R match: during the search
+    // `HistoryHintComplete` takes the match, and elsewhere it does nothing, as there are no hints.
     keys.add_binding(
         KeyModifiers::NONE,
         KeyCode::Enter,
         ReedlineEvent::UntilFound(vec![
             ReedlineEvent::MenuAccept,
-            ReedlineEvent::Multiple(vec![ReedlineEvent::ExecuteHostCommand(String::new())]),
-            ReedlineEvent::Enter,
+            ReedlineEvent::HistoryHintComplete,
+            ReedlineEvent::ExecuteHostCommand(String::new()),
         ]),
     );
-    // Ctrl-X switches shell mode (closing the menu; nothing during Ctrl-R).
+    // Ctrl-X switches shell mode, closing the menu, or leaving Ctrl-R as Esc does.
     keys.add_binding(
         KeyModifiers::CONTROL,
         KeyCode::Char('x'),
@@ -117,7 +117,7 @@ pub fn run(rc: bool) -> i32 {
 
     let mut shell = true;
     loop {
-        run::reap_jobs();
+        run::reap_jobs(true);
         let dir = short_dir();
         let (ps1, ps2) = Python::attach(|py| (python_prompt(py, "ps1"), python_prompt(py, "ps2")));
         let mut prompt = ShellPrompt {

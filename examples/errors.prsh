@@ -1,10 +1,12 @@
 #!/usr/bin/env prsh
 # Failures are exceptions: a script stops at the first one, unless it catches it.
-from contextlib import suppress
+
+# Test a command: $? gives True or False instead of raising.
+if $?(grep -q '^root:' /etc/passwd):
+    print("root has an account")
 
 # Allow a failure.
-with suppress(ShellError):
-    $(rm /tmp/prsh-example-that-does-not-exist 2> /dev/null)
+$?(rm /tmp/prsh-example-that-does-not-exist 2> /dev/null)
 
 # Look at it: its exit code, its command, and its output when it was captured.
 try:
@@ -14,7 +16,7 @@ except ShellError as e:
     print("cmd:", e.cmd)
     print("out:", repr(e.out))
 
-# Use the exit code as an answer: grep -q fails when nothing matches.
+# When the code matters: grep -q fails with 1 when nothing matches, 2 when it can't read.
 def has_line(path, text):
     try:
         $(grep -qF @text @path)

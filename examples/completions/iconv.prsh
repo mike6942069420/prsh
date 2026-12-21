@@ -1,0 +1,16 @@
+# iconv: the encodings it knows (`iconv -l`) after -f and -t, its options, otherwise files.
+
+OPTIONS = ["-c", "-f", "-l", "-o", "-s", "-t", "--from-code=", "--list", "--output=", "--silent",
+           "--to-code=", "--help", "--version"]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    long = typed.startswith(("--from-code=", "--to-code="))
+    prefix = typed.partition("=")[0] + "=" if long else ""
+    if before in ("-f", "-t") or prefix:
+        try:  # "437//", or "ANSI_X3.4-1968//, ASCII//, ..." elsewhere than glibc
+            names = $(iconv -l).replace(",", " ").replace("//", " ").split()
+        except ShellError:
+            return []
+        return [prefix + name for name in names]
+    return OPTIONS if typed.startswith("-") else None

@@ -16,7 +16,7 @@ ${EDITOR} = "vim"
 ## Highlighted
 - **Files:** `.prsh`, `~/.prshrc`, and scripts that start with `#!/usr/bin/env prsh`.
 - **Python**, with VS Code's own Python grammar.
-- **Commands:** `$(...)` and `$word`, the command names, pipes, redirections, `&`, globs, `~` and
+- **Commands:** `$(...)` and `$word` (and `$?(...)`, `$?word`), the command names, pipes, redirections, `&`, globs, `~` and
   quotes.
 - **Python values in commands:** `@name` and `@(expr)`, but only `@(expr)` inside double quotes.
 - **Environment variables:** `${NAME}`.
@@ -27,6 +27,8 @@ Error checking and completion: the Python extension doesn't analyse `.prsh` file
 `prsh --check` for syntax errors.
 
 ## Changelog
+- **0.1.9** (2026-12-21): `$?(...)` and `$?word`, as prsh 0.8 reads them, and `$?` inside a command
+  marked as an error.
 - **0.1.8** (2026-12-20): a shorter description, and an opening that says what prsh is.
 - **0.1.7** (2026-12-16): a link to prsh at the top of this page.
 - **0.1.6** (2026-12-16): links to the repository and its issues.

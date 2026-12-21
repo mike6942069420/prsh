@@ -1,0 +1,24 @@
+# update-alternatives: its actions, then the names of the alternatives (the links in
+# /etc/alternatives), then after --set one of its choices (from --list). alternatives (Fedora) is
+# linked to it.
+import os
+
+ACTIONS = ["--install", "--remove", "--set", "--auto", "--config", "--display", "--query",
+           "--list", "--remove-all", "--all", "--get-selections", "--set-selections",
+           "--altdir", "--admindir", "--log", "--force", "--skip-auto", "--quiet", "--verbose",
+           "--help", "--version"]
+
+def complete(words):
+    before = words[-2]
+    if before in ("--set", "--remove", "--auto", "--config", "--display", "--query", "--list",
+                  "--remove-all"):
+        try:
+            return os.listdir("/etc/alternatives")
+        except OSError:
+            return []
+    if len(words) > 3 and words[-3] in ("--set", "--remove"):
+        try:
+            return $(@(words[0]) --list @before).splitlines()
+        except ShellError:
+            return []
+    return ACTIONS if len(words) == 2 or words[-1].startswith("-") else None

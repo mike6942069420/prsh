@@ -1,0 +1,137 @@
+#!/usr/bin/env -S prsh -i
+# A tutorial in the interactive shell: run it with `prsh -i tutor.prsh`. Each lesson ends with a
+# task, which the tutor checks before each prompt, and the next lesson comes once it is done. It
+# works in a temporary folder, deleted when the shell exits.
+import atexit, os, shutil, sys, tempfile
+
+LESSONS = [
+    ("Commands", """\
+The red dot that ends the prompt means shell mode. Each line starts inside $(), which
+runs a command, so you type commands as in bash:
+    ls -l
+Task: make a folder named work.
+Answer: mkdir work""", lambda: os.path.isdir("work")),
+
+    ("Python mode", """\
+Ctrl-X switches between shell mode and Python mode, where the dot is a space. There you
+write Python, and $(...) is a command. When its value is used, it gives the command's
+output, as a str without the final newline:
+    kernel = $(uname -r)
+    print(kernel.split('.')[0])
+Task: in Python mode, put the output of uname -s in a variable named system.
+Answer: system = $(uname -s)""", lambda: system == $(uname -s)),
+
+    ("Python values in commands", """\
+@name puts a variable into a command, and @(...) any expression. Each value is one
+argument, spaces and all, never split as bash would split it. The tutor has set
+name = 'my notes.txt'.
+    $(echo @name has @(len(name)) letters)
+Task: create a file with that name, with touch.
+Answer: $(touch @name)""", lambda: os.path.isfile(name)),
+
+    ("Lists", """\
+A list or a tuple gives one argument per item. The tutor has set
+colors = ['red', 'green', 'blue'].
+    $(echo @colors)
+Task: create one file per color, with a single touch.
+Answer: $(touch @colors)""", lambda: all(os.path.isfile(c) for c in colors)),
+
+    ("Pipes and redirections", """\
+|, >, >>, <, 2> and 2>&1 work as in bash. This folder has fruits.txt, one fruit per
+line.
+    $(sort fruits.txt | head -2)
+Task: write the lines of fruits.txt that contain "an" into an.txt.
+Answer: $(grep an fruits.txt > an.txt)""", lambda: open("an.txt").read() == "banana\nmango\n"),
+
+    ("Failures", """\
+A command that fails raises ShellError, which stops the line, or the script, unless it is
+caught. Try $(grep kiwi fruits.txt) to see one. $?(...) gives True or False instead:
+    if $?(grep -q apple fruits.txt): print('apples')
+Task: set found to whether fruits.txt has a kiwi.
+Answer: found = $?(grep -q kiwi fruits.txt)""", lambda: found is False),
+
+    ("Environment variables", """\
+${NAME} reads and writes an environment variable, and the commands that follow see it.
+Setting it to None unsets it.
+    ${EDITOR} = 'vim'
+    $(sh -c 'echo $EDITOR')
+Task: set GREETING to hi.
+Answer: ${GREETING} = 'hi'""", lambda: ${GREETING} == "hi"),
+
+    ("Background jobs", """\
+A trailing & runs a command in the background and gives its job, with job.pid,
+job.running, job.wait() and job.kill(). Ctrl-Z, jobs and fg work as in bash.
+    server = $(python3 -m http.server &)
+Task: start sleep 2 in the background as job, then wait for it.
+Answer: job = $(sleep 2 &), then job.wait()""", lambda: not job.running),
+
+    ("Lines as they come", """\
+A trailing | gives the output's lines to Python as they come, without waiting for the
+command to end. Leaving the loop early ends the command.
+    for line in $(journalctl -f |): print(line.upper())
+Task: set first to the first line of sh -c 'echo ready; sleep 30', without waiting 30 s.
+Answer: for first in $(sh -c 'echo ready; sleep 30' |): break""", lambda: first == "ready"),
+]
+
+INTRO = """
+Welcome to the prsh tutor. This is prsh itself: type at its prompt, and each lesson
+comes once the task of the one before is done. You are in a temporary folder, deleted
+when you leave."""
+
+END = """
+That's the tutor. Tab completes commands, files and Python names, and Ctrl-R searches
+what you ran before. README.md (or man prsh) has every rule. To leave, press Ctrl-D on
+an empty line in Python mode."""
+
+STYLES = {"    ": "36", "Task:": "1;32", "Answer:": "2"}  # code cyan, task green, answer dim
+
+
+class Tutor:
+    """The prompt: before each, it checks the task and shows the next lesson once it's done."""
+
+    lesson = -1
+
+    def __str__(self):
+        if self.lesson < 0:
+            print(INTRO)
+        elif self.done():
+            print("\x1b[32mDone.\x1b[0m")
+        else:
+            return self.prompt()
+        self.lesson += 1
+        if self.lesson == len(LESSONS):
+            print(END)
+            del sys.ps1  # the usual prompt from now on
+            return self.prompt()
+        title, text, _ = LESSONS[self.lesson]
+        print(f"\n\x1b[1m{self.lesson + 1}. {title}\x1b[0m")
+        for line in text.splitlines():
+            style = next((s for p, s in STYLES.items() if line.startswith(p)), "0")
+            print(f"\x1b[{style}m{line}\x1b[0m")
+        print()
+        return self.prompt()
+
+    def done(self):
+        try:
+            return LESSONS[self.lesson][2]()
+        except Exception:  # a name not set yet, a file not made yet
+            return False
+
+    def prompt(self):
+        return f"\x1b[32m[lesson {min(self.lesson + 1, len(LESSONS))}/{len(LESSONS)}]@\x1b[0m "
+
+
+def leave():
+    shutil.rmtree(folder, ignore_errors=True)
+    if tutor.lesson < 0:
+        print("The tutor runs in the interactive shell: prsh -i tutor.prsh")
+
+
+folder = tempfile.mkdtemp(prefix="prsh-tutor-")
+os.chdir(folder)
+with open("fruits.txt", "w") as f:
+    f.write("apple\nbanana\ncherry\nmango\npear\n")
+name = "my notes.txt"
+colors = ["red", "green", "blue"]
+sys.ps1 = tutor = Tutor()
+atexit.register(leave)

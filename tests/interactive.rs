@@ -1350,3 +1350,111 @@ fn custom_prompt() {
     p.line("exit()");
     assert_eq!(p.exit_code(), 0);
 }
+
+/// `$(cmd |)` at the prompt: it runs without the terminal, reads nothing, and never outlives its
+/// loop, so nothing about it shows later.
+#[test]
+fn streams() {
+    let mut p = Pty::start("streams", &[]);
+    p.line("for l in $(sh -c 'echo one; sleep 0.3; echo two' |): print('got', l)");
+    p.expect("got one\ngot two\n");
+    // Its stdin is empty: it doesn't stop, waiting for the terminal.
+    p.line("for l in $(cat |): print('got', l)");
+    p.line("print('st' + 'din')");
+    p.expect("stdin");
+    // Leaving early ends it and waits for it: what it prints as it ends comes before the prompt.
+    p.line(r#"for l in $(sh -c 'trap "echo by""e >&2; exit" TERM; echo a; while :; do sleep 0.1; done' |): break"#);
+    p.expect("bye\n[tester@");
+    // Ctrl-C ends it, and what it started, as Ctrl-C ends a command.
+    p.line("for l in $(sh -c 'sleep 30 & echo $!; wait' |): pid = int(l)");
+    p.pause(300);
+    p.send_now("\x03");
+    p.expect("^C\n[tester@");
+    p.pause(200);
+    p.line("import os; print('sl' + 'eep', 'gone' if not os.path.exists(f'/proc/{pid}') else open(f'/proc/{pid}/stat').read().split()[2])");
+    p.expect("sleep ");
+    let state = p.out[p.seen..]
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    assert!(state == "gone" || state == "Z", "{state}");
+    // Ctrl-C while it waits for one that ignores SIGTERM and never writes again: the wait stops
+    // without a message (no "Exception ignored"), and the job, ended later, shows nowhere.
+    p.line(r#"for l in $(sh -c 'trap "" TERM; echo a; sleep 1' |): break"#);
+    p.pause(300);
+    p.send_now("\x03");
+    p.expect("^C\n[tester@");
+    p.pause(1200);
+    p.line("$jobs");
+    p.line("print('no' + 'thing')");
+    p.expect("nothing");
+    for shown in ["Exception", "Traceback", "] done", "Terminated", "[1]"] {
+        assert!(!p.out.contains(shown), "{shown}:\n{}", p.out);
+    }
+    // It has no terminal: one that asks there (as sudo asks for a password) fails, not waits.
+    p.line("for l in $(sh -c 'echo asking; read x < /dev/tty' |): print('line', l)");
+    p.expect("line asking");
+    p.expect("exited with status");
+    p.expect("[tester@");
+    // In shell mode, `cmd |` alone is an error: nothing would read its lines.
+    p.host("\x18");
+    p.send("ls |\r");
+    p.expect("nothing reads its lines");
+    p.expect("@•$()");
+    p.host("\x18");
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+/// examples/tutor.prsh: each lesson comes once the task of the one before is done, checked before
+/// each prompt, and the tutor's folder is deleted at the exit.
+#[test]
+fn tutor() {
+    let tutor = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/tutor.prsh");
+    let mut p = Pty::spawn("tutor", &[], &["-i", tutor]);
+    p.expect("1. Commands");
+    // In shell mode, as the shell starts.
+    p.expect("[lesson 1/9]@•$()");
+    p.send("mkdir work\r");
+    p.expect("Done.");
+    p.expect("2. Python mode");
+    p.expect("[lesson 2/9]@•$()");
+    p.host("\x18");
+    p.expect("[lesson 2/9]@ ");
+    // A wrong answer leaves the lesson as it is.
+    p.line("system = 'x'");
+    p.expect("[lesson 2/9]@ ");
+    p.pause(100);
+    assert!(!p.out.contains("3. Python"), "{}", p.out);
+    for (answer, next) in [
+        ("system = $(uname -s)", "3. Python values in commands"),
+        ("$(touch @name)", "4. Lists"),
+        ("$(touch @colors)", "5. Pipes and redirections"),
+        ("$(grep an fruits.txt > an.txt)", "6. Failures"),
+        (
+            "found = $?(grep -q kiwi fruits.txt)",
+            "7. Environment variables",
+        ),
+        ("${GREETING} = 'hi'", "8. Background jobs"),
+        ("job = $(sleep 2 &)", "[lesson 8/9]@ "),
+        ("job.wait()", "9. Lines as they come"),
+        (
+            "for first in $(sh -c 'echo ready; sleep 30' |): break",
+            "That's the tutor.",
+        ),
+    ] {
+        p.line(answer);
+        p.expect(next);
+    }
+    p.line("print('in', folder)");
+    p.expect("in /");
+    let folder = p.out[p.seen..].lines().next().unwrap().to_string();
+    let folder = PathBuf::from(format!("/{folder}"));
+    // Then the usual prompt.
+    p.expect("[tester@");
+    assert!(folder.join("an.txt").exists(), "{}", folder.display());
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+    assert!(!folder.exists());
+}

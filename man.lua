@@ -39,6 +39,12 @@ function BulletList(list)
   return pandoc.DefinitionList(items)
 end
 
+-- In a table cell, GitHub reads `\|` as `|`, also in code, where pandoc keeps the `\`.
+function Code(code)
+  code.text = code.text:gsub("\\|", "|")
+  return code
+end
+
 -- The syntax table: its header row goes.
 function Table(tbl)
   local items = {}

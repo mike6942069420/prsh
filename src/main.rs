@@ -244,7 +244,9 @@ pub fn exec(py: Python, src: &str, filename: &str, single: bool) -> PyResult<()>
     let globals = py.import("__main__")?.dict();
     py.import("builtins")?
         .call_method1("exec", (compiled, globals))?;
-    Ok(())
+    // A Ctrl-C that Python hasn't raised yet, such as one that stopped the wait of a stream that
+    // was left early, at the end of the code, stops this code, not the next.
+    py.check_signals()
 }
 
 /// Translates prsh code to Python and compiles it, without running it.

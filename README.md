@@ -33,6 +33,8 @@ for f in files.splitlines():
 if "main.rs" in files:
     $(cargo build --release)
 $htop                                   # a command without arguments
+for line in $(journalctl -f |):         # a running command's lines, as they come
+    print(line)
 ${EDITOR} = "vim"                       # environment variables
 ```
 
@@ -121,6 +123,16 @@ shell, but it lasts only as long as that shell.
 
 The Nix package also installs this documentation as a man page: `man prsh`.
 
+### First steps
+
+For a quick introduction, run the tutor. It teaches the rules one at a time, in prsh itself, with
+a task for each:
+
+```bash
+curl -O https://raw.githubusercontent.com/mike6942069420/prsh/main/examples/tutor.prsh
+prsh -i tutor.prsh
+```
+
 ## Usage
 
 ```bash
@@ -133,7 +145,8 @@ prsh --translate s.prsh   # print the Python a script becomes, line for line
 ```
 
 `${0}` is the script (or `-c`, `-`), and `${1}`, `${2}`... are its arguments. `sys.argv` holds
-them too. Scripts to learn from or start with are in the [`examples`](examples) folder.
+them too. Scripts to learn from or start with are in the [`examples`](examples) folder, and
+[`tutor.prsh`](examples/tutor.prsh) is a tutor: `prsh -i tutor.prsh`.
 
 ### Options
 
@@ -184,6 +197,7 @@ import, never cached in `__pycache__`.
 | `$word` | run a command that has no arguments (no space after `$`) |
 | `$(...)` | run a command or pipeline |
 | `$?word`, `$?(...)` | run it and give whether it succeeded: `True` or `False` |
+| `$(... \|)` | run it and give its output's lines as they come: `for line in $(cmd \|):` |
 | `${NAME}` | an environment variable: read it, set it with `${NAME} = value`, delete it with `${NAME} = None` |
 | `${0}`, `${1}`... | the script's name and arguments |
 | `@name`, `@(expr)` | inside a command: insert a Python value |
@@ -219,8 +233,8 @@ print("done by", $whoami)                            # a command without argumen
 1. **Output.** If a `$` command is a statement on its own, it writes directly to the terminal, so
    `$htop` and `$(vim f)` work. If its value is used, its stdout is returned as a `str`, without
    the trailing newlines: `x = $(ls)`. Stderr always goes to the terminal. Use `.splitlines()` to
-   get lines. The value comes when the command ends: to read the lines of one that keeps running
-   (`swaymsg -t subscribe`), use Python's `subprocess.Popen`.
+   get lines. The value comes when the command ends. To read the lines of one that keeps running
+   (`swaymsg -t subscribe`) as they come, end it with `|`, as in **Streams** below.
 2. **Failure is an exception.** A command that exits with a non-zero status raises `ShellError`,
    which has `.code`, `.cmd` and `.out` (the captured output, if any). A script stops at the first
    failure, and an interactive line stops where it failed. To test a command instead, write `$?`.
@@ -259,17 +273,30 @@ print("done by", $whoami)                            # a command without argumen
   terminal, and gives its job: `job = $(server &)`. `job.pid` is its process ID (a pipeline's
   last command's, as bash's `$!`), and `job.running` tells whether it still runs.
   `job.wait()` waits for it, and raises `ShellError` if it failed, as any command does.
-  `job.kill()` ends it. To run several at once: `jobs = [$(gzip @f &) for f in files]`, then
-  `job.wait()` for each. A job that nothing waits for still runs, even after the script ends. At
-  the prompt, a job shows its number for `fg`: `[1] 4242`. A command inside another command
-  can't end with `&`.
+  `job.kill()` ends it, and at the prompt also what it started. To run several at once:
+  `jobs = [$(gzip @f &) for f in files]`, then `job.wait()` for each. A job that nothing waits
+  for still runs, even after the script ends. At the prompt, a job shows its number for `fg`:
+  `[1] 4242`. A command inside another command can't end with `&`.
+- **Streams:** a trailing `|` gives the output to Python line by line, as it comes:
+  `for line in $(swaymsg -t subscribe '["output"]' |):`. The command starts at once. Each line
+  is a `str` without its `\n` or `\r\n` (a lone `\r` doesn't end a line), decoded as `$(...)`
+  decodes, blank lines included. Its stdin is empty unless you redirect it. If it fails,
+  `ShellError` comes after its last line. Leaving the loop early (`break`, an exception, Ctrl-C),
+  or dropping the value, ends the command with SIGTERM, and prsh waits for it to end. At the
+  prompt it runs without a terminal, in a session of its own. A program that would ask something
+  there, as `sudo` does for a password, fails at once instead of waiting (run `sudo -v` first).
+  Ctrl-C reaches prsh, which ends the command with what it started, and it never shows in
+  `jobs`. Alone on its line, or inside another command, it is an error. Many programs hold back
+  their output when it goes to a pipe rather than a terminal, so lines may come late or in
+  bunches. `stdbuf -oL cmd` fixes that for most, or the program's own option:
+  `grep --line-buffered`, `python3 -u`.
 - **Not supported, on purpose:** `;`, `&&` and `||` (use separate `$()` lines, which already stop
   at a failure, and `if not $?(...)`), heredocs, brace expansion, and `FOO=1 cmd` (use
   `$(env FOO=1 cmd)`).
 
 ### Builtins
 
-They run inside prsh, so they can't be used in a pipeline or end with `&`.
+They run inside prsh, so they can't be used in a pipeline or end with `&` or `|`.
 
 - **`cd`:** `cd` alone goes home, `cd -` goes to the previous directory. It updates `PWD` and
   `OLDPWD`.
@@ -429,20 +456,20 @@ them. And prsh is as fast as Python, because no extra interpreter sits in betwee
 
 ## Performance
 
-prsh starts like Python, runs commands as fast as the fastest shells, and runs script logic at
-Python's speed: several times faster than bash and zsh.
+prsh starts like Python, runs commands nearly as fast as the fastest shells, and runs script logic
+at Python's speed: several times faster than bash and zsh.
 
 | Shell | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| **prsh 0.8** | **13 ms** | **357 ms** | **23 ms** | **28 ms** | **14 MiB** |
-| dash 0.5.13 | 0.6 ms | 353 ms | 96 ms | 103 ms | 3.2 MiB |
-| bash 5.3 | 1.7 ms | 535 ms | 146 ms | 464 ms | 4.3 MiB |
-| zsh 5.9 | 1.9 ms | 500 ms | 60 ms | 365 ms | 4.2 MiB |
-| fish 4.9 | 1.6 ms | 353 ms | 1,303 ms | 2,591 ms | 8.2 MiB |
-| nushell 0.117 | 10 ms | 589 ms | 86 ms | 56 ms | 32 MiB |
-| xonsh 0.25 | 153 ms | 14,539 ms | 160 ms | 191 ms | 46 MiB |
-| PowerShell 7.7 | 71 ms | 615 ms | 227 ms | 934 ms | 88 MiB |
-| Python 3.14 (reference) | 12 ms | 362 ms | 22 ms | 36 ms | 12 MiB |
+| **prsh 0.9** | **8.9 ms** | **238 ms** | **18 ms** | **24 ms** | **14 MiB** |
+| dash 0.5.13 | 0.3 ms | 224 ms | 87 ms | 87 ms | 2.7 MiB |
+| bash 5.3 | 1.1 ms | 298 ms | 141 ms | 474 ms | 4.1 MiB |
+| zsh 5.9 | 1.3 ms | 326 ms | 54 ms | 359 ms | 4.2 MiB |
+| fish 4.9 | 1.0 ms | 235 ms | 1,266 ms | 2,548 ms | 8.4 MiB |
+| nushell 0.117 | 6.8 ms | 415 ms | 78 ms | 49 ms | 32 MiB |
+| xonsh 0.25 | 126 ms | 13,415 ms | 134 ms | 173 ms | 46 MiB |
+| PowerShell 7.7 | 60 ms | 453 ms | 203 ms | 870 ms | 87 MiB |
+| Python 3.14 (reference) | 8.8 ms | 252 ms | 18 ms | 30 ms | 12 MiB |
 
 - **Startup:** running an empty command.
 - **1,000 commands:** running the `true` program 1,000 times.
@@ -452,11 +479,12 @@ Python's speed: several times faster than bash and zsh.
 
 Each time is a whole run, startup included, and the mean of 5 to 40 runs with
 [hyperfine](https://github.com/sharkdp/hyperfine) 2.0. They were measured on an AMD Ryzen AI 9 HX
-370 laptop on AC power, under NixOS, with nixpkgs' version of each shell, on 2026-12-20 (prsh
-0.8 on 2026-12-21). Python isn't a shell: it is the same work in plain `python3`, with
+370 laptop on AC power, under NixOS, with nixpkgs' version of each shell, on 2026-12-21. Each run
+was pinned to the processor's 8 fast threads. Its other 16 are slower Zen 5c cores, which made the
+times vary from run to run. Python isn't a shell: it is the same work in plain `python3`, with
 `subprocess` for the commands.
 
-Startup is where prsh loses: about 10 ms more than bash, which is Python starting. You won't
+Startup is where prsh loses: about 8 ms more than bash, which is Python starting. You won't
 notice it at a prompt, but a prsh script that another program runs thousands of times will.
 
 Every release since 0.1 measures the same, within noise: nearly all of the time is Python's and
@@ -470,17 +498,18 @@ above.
 
 | Version | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| 0.8.0 | 12.7 ms | 357 ms | 23.3 ms | 27.7 ms | 13.6 MiB |
-| 0.7.1 | 12.2 ms | 370 ms | 23.3 ms | 27.6 ms | 13.5 MiB |
-| 0.7.0 | 12.1 ms | 384 ms | 22.0 ms | 28.3 ms | 13.5 MiB |
-| 0.6.0 | 12.3 ms | 367 ms | 22.2 ms | 28.8 ms | 13.3 MiB |
-| 0.5.0 | 11.8 ms | 371 ms | 22.9 ms | 27.7 ms | 13.3 MiB |
-| 0.4.1 | 12.4 ms | 384 ms | 22.7 ms | 27.1 ms | 13.1 MiB |
-| 0.4.0 | 11.9 ms | 371 ms | 23.0 ms | 27.6 ms | 13.3 MiB |
-| 0.3.0 | 12.0 ms | 371 ms | 22.1 ms | 27.7 ms | 13.5 MiB |
-| 0.2.1 | 11.7 ms | 379 ms | 22.7 ms | 27.6 ms | 13.3 MiB |
-| 0.2.0 | 11.6 ms | 371 ms | 22.1 ms | 27.9 ms | 13.3 MiB |
-| 0.1.0 | 11.6 ms | 382 ms | 22.1 ms | 28.0 ms | 13.3 MiB |
+| 0.9.0 | 8.7 ms | 238 ms | 18.2 ms | 22.6 ms | 13.4 MiB |
+| 0.8.0 | 9.2 ms | 240 ms | 18.0 ms | 22.7 ms | 13.6 MiB |
+| 0.7.1 | 9.0 ms | 237 ms | 18.1 ms | 22.3 ms | 13.5 MiB |
+| 0.7.0 | 8.8 ms | 237 ms | 18.1 ms | 23.1 ms | 13.3 MiB |
+| 0.6.0 | 8.9 ms | 237 ms | 17.9 ms | 22.7 ms | 13.3 MiB |
+| 0.5.0 | 9.0 ms | 237 ms | 18.0 ms | 22.8 ms | 13.5 MiB |
+| 0.4.1 | 9.1 ms | 238 ms | 18.1 ms | 22.4 ms | 13.5 MiB |
+| 0.4.0 | 9.1 ms | 238 ms | 18.0 ms | 23.0 ms | 13.3 MiB |
+| 0.3.0 | 8.9 ms | 237 ms | 18.2 ms | 23.0 ms | 13.5 MiB |
+| 0.2.1 | 9.1 ms | 238 ms | 18.1 ms | 23.0 ms | 13.5 MiB |
+| 0.2.0 | 8.9 ms | 237 ms | 18.3 ms | 23.1 ms | 13.5 MiB |
+| 0.1.0 | 9.1 ms | 237 ms | 18.0 ms | 23.4 ms | 13.5 MiB |
 
 </details>
 
@@ -490,10 +519,10 @@ above.
 Each task is a script, run with the shell's configuration off: `zsh -f`, `fish --no-config`,
 `nu -n`, `xonsh --no-rc` and `pwsh -NoProfile -NonInteractive -File`. Startup runs `-c ''`
 (PowerShell: `-Command exit`). `true` is called by its full path, since most shells also have it
-as a builtin.
+as a builtin. `taskset` keeps every run on the fast threads, which `lscpu -e=CPU,MAXMHZ` lists.
 
 ```bash
-hyperfine -N --warmup 2 --runs 15 'prsh loop.prsh' 'bash loop.bash' 'zsh -f loop.zsh' # ...
+taskset -c 0-3,12-15 hyperfine -N --warmup 2 --runs 15 'prsh loop.prsh' 'bash loop.bash' 'zsh -f loop.zsh' # ...
 ```
 
 Loop:
@@ -565,7 +594,7 @@ print (^seq 200000 | lines | into int | math sum)
 
 ## Project status
 
-Version 0.8. See the [changelog](CHANGELOG.md) for what changed.
+Version 0.9. See the [changelog](CHANGELOG.md) for what changed.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   jobs, failures as exceptions or as `True` / `False`.

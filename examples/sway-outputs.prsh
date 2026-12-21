@@ -1,0 +1,16 @@
+#!/usr/bin/env prsh
+# Runs a command each time a monitor is plugged in or out in sway, with the names of the active
+# outputs after it. Ctrl-C stops.
+#   ./sway-outputs.prsh notify-send outputs
+import json, sys
+
+command = sys.argv[1:]
+if not command:
+    sys.exit(f"usage: {sys.argv[0]} COMMAND [ARG...]")
+
+def outputs():
+    return sorted(o["name"] for o in json.loads($(swaymsg -r -t get_outputs)) if o["active"])
+
+# -m keeps listening, and a trailing | gives each event as it comes: one line of JSON (-r).
+for event in $(swaymsg -r -m -t subscribe '["output"]' |):
+    $(@command @(outputs()))

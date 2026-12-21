@@ -3,6 +3,18 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.9.0 (2026-12-21)
+- `$(cmd |)` gives a command's output line by line, as it comes, as in
+  `for line in $(journalctl -f |):`. Leaving the loop early ends the command. A trailing `|` was a
+  syntax error.
+- `examples/sway-outputs.prsh` runs a command each time a monitor is plugged in or out, from
+  sway's events as they come. `follow-log.prsh` notifies new journal lines that match, and
+  `basics.prsh` and `git-authors.prsh` use `$(cmd |)` too.
+- At the prompt, `job.kill()` also ends what the job's commands started, as Ctrl-C does for a
+  command.
+- `examples/tutor.prsh`, a tutorial in the interactive shell (`prsh -i examples/tutor.prsh`): a
+  lesson for each rule, each with a task that it checks before showing the next.
+
 ## 0.8.0 (2026-12-21)
 - Ctrl-X during a Ctrl-R search leaves the search, as Esc does, and switches the line typed before
   it. It did nothing.

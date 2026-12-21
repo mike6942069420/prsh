@@ -463,6 +463,121 @@ print(codes)
     );
 }
 
+/// `$(cmd |)` gives its output's lines as they come, and never outlives its loop.
+#[test]
+fn streams() {
+    let code = r#"
+import os, signal, threading, time
+# Without "\n" or "\r\n"; a lone "\r" stays, blank lines too, and a last one without "\n".
+print([l for l in $(printf 'a\nb\r\nx\ry\n\n\nlast' |)])
+# Each line as it comes.
+t = time.monotonic()
+for l in $(sh -c 'echo first; sleep 1; echo second' |):
+    print(l, time.monotonic() - t < 0.8)
+# Decoded as $(...) does: bytes that aren't UTF-8 survive.
+for l in $(printf 'a\377b\n' |):
+    $(printf %s @l | od -An -tx1)
+# It starts at once.
+lines = $(sh -c 'touch started; echo x' |)
+time.sleep(0.3)
+print(os.path.exists("started"))
+# A failure raises after the last line, pipefail included.
+try:
+    for l in $(sh -c 'echo a; exit 3' |):
+        print(l)
+except ShellError as e:
+    print("failed", e.code)
+try:
+    for l in $(false | echo b |):
+        print(l)
+except ShellError as e:
+    print("failed", e.code, e.cmd)
+# Its stdin is empty, unless redirected.
+for l in $(cat |):
+    print("read", l)
+for l in $(cat < /dev/stdin |):
+    print("redirected", l)
+# Left early, it ends and is waited for: SIGTERM to each command of the pipeline.
+for l in $(sh -c 'trap "sleep 0.3; touch ended1; exit" TERM; echo a; while :; do sleep 0.1; done' | sh -c 'trap "sleep 0.3; touch ended2; exit" TERM; cat' |):
+    break
+print(os.path.exists("ended1"), os.path.exists("ended2"))
+# One that ignores SIGTERM ends at its next write.
+t = time.monotonic()
+for l in $(sh -c 'trap "" TERM; while :; do echo x; sleep 0.2; done' |):
+    break
+print("ignored", time.monotonic() - t < 1)
+# So does its value going away.
+lines = $(sh -c 'trap "touch ended3; exit" TERM; echo ready; while :; do sleep 0.1; done' |)
+next(lines)
+lines = None
+print(os.path.exists("ended3"))
+# Ctrl-C while it waits for the end: the next call waits again, and raises if it failed.
+it = $(sh -c 'echo a; exec >&-; sleep 0.5; exit 4' |)
+next(it)
+threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
+try:
+    next(it)
+except KeyboardInterrupt:
+    try:
+        next(it)
+    except ShellError as e:
+        print("after Ctrl-C", e.code)
+# Any iterator's use, and nothing more after the end.
+it = $(printf 'a\nb\nc\n' |)
+print(next(it), list(it), list(it))
+# Ctrl-C: KeyboardInterrupt, and the command is ended.
+threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+try:
+    for l in $(sh -c 'trap "touch ended4; exit" TERM; echo a; while :; do sleep 0.1; done' |):
+        pass
+except KeyboardInterrupt:
+    print("interrupted", os.path.exists("ended4"))
+"#;
+    let o = run_in(&dir("streams"), &["-c", code], "data\n");
+    assert_eq!(
+        (o.out.as_str(), o.code),
+        (
+            "['a', 'b', 'x\\ry', '', '', 'last']\nfirst True\nsecond False\n 61 ff 62\nTrue\n\
+             a\nfailed 3\nb\nfailed 1 ['false']\nredirected data\nTrue True\nignored True\n\
+             True\nafter Ctrl-C 4\na ['b', 'c'] []\ninterrupted True\n",
+            0
+        ),
+        "stderr:\n{}",
+        o.err
+    );
+    // A Ctrl-C that stops the wait for one that ignores SIGTERM, at the end of the script, still
+    // ends it as Ctrl-C does: silently, with 130.
+    let o = prsh(
+        "stream_last",
+        "import os, signal, threading\n\
+         threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()\n\
+         for l in $(sh -c 'trap \"\" TERM; echo a; sleep 1' |): break",
+    );
+    assert_eq!((o.err.as_str(), o.code), ("", 130));
+    fails("stream_alone", "$(ls |)", 1, "nothing reads its lines");
+    fails(
+        "stream_cd",
+        "for l in $(cd / |): pass",
+        1,
+        "cd can't be used in a pipeline",
+    );
+    fails(
+        "stream_missing",
+        "for l in $(nosuchcmd |): pass",
+        127,
+        "command not found",
+    );
+    let o = run_in(
+        &dir("stream_trace"),
+        &["-x", "-c", "for l in $(echo hi | cat |): print(l)"],
+        "",
+    );
+    assert_eq!(
+        (o.err.as_str(), o.out.as_str()),
+        ("+ echo hi | cat |\n", "hi\n")
+    );
+}
+
 #[test]
 fn failures_are_exceptions() {
     let code = r#"
@@ -872,6 +987,27 @@ fn examples_are_valid() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let o = run_in(&dir("examples"), &args, "");
     assert_eq!((o.err.as_str(), o.code), ("", 0));
+}
+
+/// Run without `-i`, the tutor says how to start it, and deletes its folder.
+#[test]
+fn tutor_needs_the_interactive_shell() {
+    let d = dir("tutor");
+    let tutor = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/tutor.prsh");
+    let o = Command::new(env!("CARGO_BIN_EXE_prsh"))
+        .arg(tutor)
+        .env("HOME", &d)
+        .env("TMPDIR", &d)
+        .output()
+        .unwrap();
+    assert_eq!(
+        (String::from_utf8_lossy(&o.stdout).as_ref(), o.status.code()),
+        (
+            "The tutor runs in the interactive shell: prsh -i tutor.prsh\n",
+            Some(0)
+        )
+    );
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
 }
 
 /// examples/README.md lists the programs linked to each shared completion file, and every link.

@@ -56,6 +56,12 @@ except ShellError as e:
 if not $?(grep -q nothing-at-all /etc/hostname):
     print("no match in /etc/hostname")
 
+# A trailing | gives its lines as it writes them, for one that keeps running or to stop early.
+# Leaving the loop ends the command.
+for path in $(find /etc -name '*.conf' 2> /dev/null |):
+    print("a config file:", path)
+    break
+
 # A trailing & runs it in the background, and gives its job.
 job = $(sleep 0.1 &)
 job.wait()

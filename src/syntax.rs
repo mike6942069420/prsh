@@ -14,6 +14,7 @@ pub const RUN: u8 = 0; // statement on its own: output goes to the terminal
 pub const CAPTURE: u8 = 1; // value is used: stdout is returned as a str
 pub const BACKGROUND: u8 = 2; // ending with &: returns the job
 pub const STATUS: u8 = 3; // `$?`: returns whether it succeeded
+pub const STREAM: u8 = 4; // ending with |: returns its lines, as they come
 
 #[derive(Debug)]
 pub struct SynErr {
@@ -54,6 +55,8 @@ pub struct Cmd {
 pub struct Pipeline {
     pub cmds: Vec<Cmd>,
     pub background: bool,
+    /// Ending with `|`: its output goes to Python, line by line.
+    pub stream: bool,
 }
 
 type Res<T> = Result<T, SynErr>;
@@ -380,12 +383,19 @@ impl<'a> Sc<'a> {
             k += 1;
         }
         let alone = stmt && (self.eof(k) || matches!(self.b[k], b'\n' | b'#' | b';'));
-        let mode = match (status, pipeline.background) {
+        let ending = if pipeline.background { "&" } else { "|" };
+        let mode = match (status, pipeline.background || pipeline.stream) {
             (true, true) => {
-                return self.err("$? waits for the command: it can't end with &", i, false);
+                let msg = format!("$? waits for the command: it can't end with {ending}");
+                return self.err(&msg, i, false);
             }
             (true, false) => STATUS,
-            (false, true) => BACKGROUND,
+            (false, true) if pipeline.background => BACKGROUND,
+            (false, true) if alone => {
+                let msg = "nothing reads its lines: use them, as in `for line in $(cmd |):`";
+                return self.err(msg, i, false);
+            }
+            (false, true) => STREAM,
             (false, false) if alone => RUN,
             (false, false) => CAPTURE,
         };
@@ -496,6 +506,8 @@ impl<'a> Sc<'a> {
         };
         if !cmd.words.is_empty() {
             p.cmds.push(cmd);
+        } else if cmd.redirs.is_empty() && !p.cmds.is_empty() && !p.background {
+            p.stream = true; // nothing after the last `|`
         } else if !cmd.redirs.is_empty() || !p.cmds.is_empty() {
             return self.err("missing command", text_end, false);
         }
@@ -627,8 +639,10 @@ impl<'a> Sc<'a> {
             return Ok(i + 3 + name.len());
         }
         let (p, nested, text_end, after) = self.shell(i + 2, true)?;
-        if p.background {
-            return self.err("a command inside another can't end with &", i, false);
+        if p.background || p.stream {
+            let ending = if p.background { "&" } else { "|" };
+            let msg = format!("a command inside another can't end with {ending}");
+            return self.err(&msg, i, false);
         }
         slots.push(sh_call(CAPTURE, &self.s[i + 2..text_end], &nested));
         parts.push(Part::Slot(slots.len() - 1));
@@ -832,6 +846,34 @@ mod tests {
             "$?()",
             "$(echo $?)",
             "$(a $?(b))",
+        ] {
+            assert!(translate(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn streams() {
+        // A trailing `|` gives mode 4: its lines go to Python as they come.
+        assert_eq!(
+            tr("for l in $(ls |):"),
+            r#"for l in __prsh_sh__(4, "ls |"):"#
+        );
+        assert_eq!(tr("x = $(a | b | )"), r#"x = __prsh_sh__(4, "a | b | ")"#);
+        let p = parse("ls | grep x |  # why\n").unwrap();
+        assert!(p.stream && p.cmds.len() == 2 && !p.background);
+        assert!(!parse("ls | grep x").unwrap().stream);
+        // Nothing would read it alone on its line; `$?` and `&` wait for it or don't; a command
+        // inside another gives a str.
+        for src in [
+            "$(ls |)",
+            "$(ls |)  # c",
+            "$(ls |); x = 1",
+            "$?(ls |)",
+            "x = $(echo $(ls |))",
+            "x = $(ls | &)",
+            "x = $(ls & |)",
+            "x = $(|)",
+            "x = $(ls | > f)",
         ] {
             assert!(translate(src).is_err(), "{src}");
         }

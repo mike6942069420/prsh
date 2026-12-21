@@ -59,6 +59,7 @@ Each test runs the real binary (mostly `prsh -c`, also script files, modules and
 - **background_commands_are_collected:** finished background commands leave no zombies.
 - **success_as_a_bool:** `$?` gives `True` or `False`, also for `cd`. A command that can't start still raises (127, 1). Ctrl-C raises `KeyboardInterrupt`.
 - **background_jobs:** `$(cmd &)` gives a job: `running`, `pid`, its `repr`, `wait()` twice raising the status kept after it was collected. A pipeline's pid is its last command's. `kill()` of a pipeline and of a stopped job (143). Ctrl-C stops `wait()` but not the job. Several jobs at once.
+- **streams:** `$(cmd |)`: lines as they come, without `\n` or `\r\n`, blank lines and a last line without `\n` kept, bytes that aren't UTF-8, an empty stdin unless redirected, starting at once, a failure after the last line (pipefail too), every command of the pipeline ended and waited for after `break` or when the value goes away, one that ignores SIGTERM ending at its next write, Ctrl-C (also during the final wait, after which the next call still raises its failure), a Ctrl-C at the end of a script exiting with 130, the errors (alone on its line, a builtin, not found) and `-x`.
 - **failures_are_exceptions:** `ShellError` with `code`, `cmd` and `out` (the partial output). Pipefail, not found (127), not executable (126), killed by a signal (137), a redirection that fails, `cd`.
 - **exit_codes:** an uncaught `ShellError` exits with its code, a Python error with 1. `suppress`, `cd`, a missing input file, Unicode, `sys.exit`, `exit('bye')`, `exit()`. Ctrl-C exits with 130 and prints nothing, a caught `KeyboardInterrupt` goes on.
 - **syntax_errors_show_the_users_line:** `;`, `&&`, `||`, `<<`, `$ ls`, `$()`, `$?` with `&`, a space or inside a command, a nested `&`, an unclosed quote, `${}`, Python errors, f-strings, `$(echo hi)print(1)`, each with the user's line and a caret.
@@ -70,6 +71,7 @@ Each test runs the real binary (mostly `prsh -c`, also script files, modules and
 - **check_and_translate:** `--check` runs nothing and reports prsh and Python errors with file and line. `--translate` prints the Python. `--check` alone exits 2.
 - **translate_into_a_closed_pipe:** `--translate` whose reader is gone stops quietly, with status 0.
 - **examples_are_valid:** `--check` on every file of `examples/`.
+- **tutor_needs_the_interactive_shell:** `examples/tutor.prsh` run without `-i` says how to start it, and deletes its folder.
 - **completion_links_are_listed:** the shared completion files listed in `examples/README.md` are the symlinks in `examples/completions`.
 - **bytes_that_are_not_utf8_survive:** captured output that isn't UTF-8 goes back into a command unchanged.
 - **nesting:** `$(...)` inside `@(...)` inside `$(...)`, at several levels.
@@ -92,6 +94,8 @@ Each test starts prsh in a pseudo-terminal, in a fresh folder that is also `HOME
 - **no_home:** without `HOME`, or with a relative one, no `.prshrc` and a history in memory only, never the current folder's.
 - **ls_colors_changes:** a change to `LS_COLORS` shows at the next Tab.
 - **shell_mode:** Ctrl-X switches a line into and out of `$()` (the red dot, the cursor kept, which lines count as one command). Each new line starts as `$()` with Tab working inside, after Ctrl-C too. `$()` alone is an error. Up recalls a Python line as Python. Ctrl-X during Ctrl-R, and Ctrl-X or Ctrl-G with the completion menu open. Inside a block, keeping the indentation. Ctrl-D and Ctrl-U on `$()`.
+- **streams:** `$(cmd |)` at the prompt: lines as they come, an empty stdin, what a command prints as it ends shown before the prompt, Ctrl-C ending it and what it started, Ctrl-C during the wait for one that ignores SIGTERM, one that asks on the terminal failing at once, nothing in `jobs` and no job message afterwards, `cmd |` alone in shell mode an error.
+- **tutor:** `examples/tutor.prsh` at the prompt: each lesson's answer typed in turn, a wrong one leaving the lesson as it is, the usual prompt after the last, its folder deleted at the exit.
 - **custom_prompt:** `sys.ps1` and `sys.ps2`, a failing prompt (its traceback, then the default), Ctrl-C while a slow prompt is computed, the menu with a prompt without a trailing space, the red dot of shell mode in a custom prompt.
 
 ## Not tested

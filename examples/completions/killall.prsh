@@ -1,0 +1,23 @@
+# killall: the names of the running programs, read from /proc, signals after -s or as -SIGNAL,
+# and its options.
+import os, signal
+
+OPTIONS = ["-e", "-g", "-I", "-i", "-q", "-r", "-s", "-u", "-v", "-w", "-y", "-o", "--exact",
+           "--ignore-case", "--interactive", "--process-group", "--regexp", "--signal", "--user",
+           "--wait", "--younger-than", "--older-than"]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-s", "--signal"):
+        return [s.name[3:] for s in signal.Signals]
+    if before in ("-u", "--user"):
+        return [line.split(":")[0] for line in $(getent passwd).splitlines()]
+    if typed.startswith("-"):
+        return OPTIONS + ["-" + s.name[3:] for s in signal.Signals]
+    names = []
+    for p in os.listdir("/proc"):
+        try:
+            names.append(open(f"/proc/{p}/comm").read().strip())
+        except OSError:  # not a process, or it has ended
+            pass
+    return names

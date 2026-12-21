@@ -1,0 +1,63 @@
+# scp: local files and hosts, as host: (with user@ too), then the files on that host after the
+# colon, listed with ssh (only with a key or an open connection: it never asks for a password).
+# rsync is linked to it.
+import os, re, shlex
+
+OPTIONS = {
+    "scp": "-3 -4 -6 -A -B -C -F -i -J -l -o -P -p -q -r -S -v",
+    "rsync": "-a -v -z -r -n -P -h -e -u -c --archive --verbose --compress --recursive --dry-run "
+             "--progress --partial --human-readable --delete --exclude= --include= --exclude-from= "
+             "--rsh= --update --checksum --info=progress2 --mkpath --backup --inplace",
+}
+
+def hosts():
+    found = []
+    ssh = os.path.expanduser("~/.ssh")
+    try:
+        for line in open(os.path.join(ssh, "config")):
+            if m := re.match(r"\s*Host\s+(.*)", line, re.I):
+                found += [h for h in m[1].split() if not any(c in h for c in "*?!")]
+    except OSError:
+        pass
+    try:
+        for line in open(os.path.join(ssh, "known_hosts")):
+            if line.strip() and not line.startswith(("|", "#", "@")):  # | : a hashed name
+                for h in line.split()[0].split(","):
+                    found.append(re.sub(r"^\[(.*)\]:\d+$", r"\1", h))  # [host]:port
+    except OSError:
+        pass
+    return found
+
+def entries(folder):
+    """The names in a folder, folders ending with /."""
+    try:
+        return [e.name + "/" * e.is_dir() for e in os.scandir(os.path.expanduser(folder or "."))]
+    except OSError:
+        return []
+
+def remote(host, folder):
+    # ~ and ~/ are kept unquoted, so the remote shell expands them
+    home, rest = ("~/", folder[2:]) if folder.startswith("~/") else ("", folder)
+    path = home + shlex.quote(rest) if rest else home or "."
+    try:
+        return $(ssh -o BatchMode=yes -o ConnectTimeout=3 @host ls -ap1 -- @path).splitlines()
+    except ShellError:
+        return []
+
+def complete(words):
+    typed = words[-1]
+    if words[-2] in ("-i", "-F", "-S"):
+        return None  # a file
+    if typed.startswith("-"):
+        return OPTIONS.get(os.path.basename(words[0]), "").split()
+    host, colon, path = typed.partition(":")
+    if colon and "/" not in host:
+        folder = path.rpartition("/")[0] + "/" if "/" in path else ""
+        return [f"{host}:{folder}{name}" for name in remote(host, folder)
+                if name not in ("./", "../")]
+    folder = typed.rpartition("/")[0] + "/" if "/" in typed else ""
+    local = [folder + name for name in entries(folder)]
+    if folder:
+        return local
+    user, at, _ = typed.rpartition("@")
+    return local + [user + at + h + ":" for h in hosts()]

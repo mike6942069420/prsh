@@ -1,0 +1,58 @@
+# rustup: its commands and their subcommands, toolchains (installed ones, or channels to
+# install), targets and components (all, or the installed ones to remove), and +toolchain.
+
+COMMANDS = {
+    "": "install uninstall toolchain default show update check target component override run "
+        "which doc man self set completions help",
+    "toolchain": "install uninstall link list help",
+    "target": "add remove list help",
+    "component": "add remove list help",
+    "override": "set unset list help",
+    "self": "update uninstall upgrade-data help",
+    "set": "default-host profile auto-self-update auto-install help",
+    "show": "active-toolchain home profile help",
+}
+CHANNELS = ["stable", "beta", "nightly"]
+
+def lines(*args):
+    try:
+        # "stable-x86_64-unknown-linux-gnu (active, default)", or "no installed toolchains"
+        return [line.split()[0] for line in $(rustup @args).splitlines()
+                if line and not line.startswith("no ")]
+    except ShellError:
+        return []
+
+def complete(words):
+    typed = words[-1]
+    if typed.startswith("+") and len(words) == 2:
+        return ["+" + t for t in lines("toolchain", "list")]
+    if typed.startswith("-"):
+        return ["-h", "--help", "-v", "--verbose", "-q", "--quiet", "--toolchain"]
+    if words[-2] == "--toolchain":
+        return lines("toolchain", "list")
+    path = [w for w in words[1:-1] if not w.startswith(("-", "+"))]
+    if not path:
+        return COMMANDS[""].split()
+    if len(path) == 1 and path[0] in COMMANDS:
+        return COMMANDS[path[0]].split()
+    match path[:2]:
+        case ["install"] | ["toolchain", "install"]:
+            return CHANNELS
+        case (["default"] | ["uninstall"] | ["run"] | ["toolchain", "uninstall"]
+              | ["override", "set"]):
+            return lines("toolchain", "list") + CHANNELS * (path[0] == "default")
+        case ["run", toolchain]:  # the command, completed as if typed alone
+            return prsh_complete(words[words.index(toolchain) + 1:])
+        case ["target", "add"]:
+            return lines("target", "list")
+        case ["target", "remove"]:
+            return lines("target", "list", "--installed")
+        case ["component", "add"]:
+            return lines("component", "list")
+        case ["component", "remove"]:
+            return lines("component", "list", "--installed")
+        case ["set", "profile"]:
+            return ["minimal", "default", "complete"]
+        case ["completions"]:
+            return ["bash", "elvish", "fish", "powershell", "zsh"]
+    return []

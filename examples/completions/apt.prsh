@@ -1,0 +1,40 @@
+# apt (Debian, Ubuntu): its commands, then packages: those available (`apt-cache pkgnames`)
+# after install, show..., the installed ones (`dpkg-query`) after remove, purge... apt-get and
+# apt-cache are linked to it.
+
+COMMANDS = """
+    install reinstall remove purge autoremove autopurge update upgrade full-upgrade dist-upgrade
+    list search show showsrc policy depends rdepends source download changelog satisfy
+    build-dep clean autoclean edit-sources check pkgnames
+""".split()
+INSTALLED = ("remove", "purge", "reinstall", "autoremove", "autopurge")
+OPTIONS = """
+    -y -q -s -d -f -t -o --yes --assume-yes --assume-no --quiet --simulate --dry-run
+    --download-only --fix-broken --no-install-recommends --install-suggests --target-release
+    --reinstall --only-upgrade --allow-downgrades --purge --installed --upgradable
+    --all-versions --help --version
+""".split()
+
+def lines(*command):
+    try:
+        return $(@command).splitlines()
+    except ShellError:
+        return []
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-t", "--target-release", "-o"):
+        return []
+    if typed.startswith("-"):
+        return OPTIONS
+    command = next((w for w in words[1:-1] if not w.startswith("-")), None)
+    if command is None:
+        return COMMANDS
+    if command in INSTALLED:
+        return lines("dpkg-query", "-W", "-f", "${Package}\n")
+    if typed.startswith((".", "/", "~")):
+        return None  # a .deb file
+    if command in ("update", "upgrade", "full-upgrade", "dist-upgrade", "clean", "autoclean",
+                   "check", "edit-sources"):
+        return []
+    return lines("apt-cache", "pkgnames", typed)

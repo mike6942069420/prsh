@@ -1,0 +1,47 @@
+# go: its commands, those of `go mod` and `go work`, its tools after `go tool`, its variables
+# after `go env`, help topics, build flags after -, and ./... where packages go.
+
+COMMANDS = """
+    bug build clean doc env fix fmt generate get install list mod run telemetry test tool version
+    vet work help
+""".split()
+SUBCOMMANDS = {
+    "mod": "download edit graph init tidy vendor verify why",
+    "work": "edit init sync use vendor",
+    "telemetry": "on off local",
+}
+TOPICS = """
+    buildconstraint buildjson buildmode c cache environment filetype goauth go.mod gopath goproxy
+    importpath modules module-auth packages private testflag testfunc vcs
+""".split()
+FLAGS = ["-a", "-C", "-n", "-o", "-p", "-race", "-msan", "-asan", "-cover", "-v", "-work", "-x",
+         "-asmflags", "-buildmode", "-buildvcs", "-compiler", "-gcflags", "-ldflags", "-mod",
+         "-modfile", "-overlay", "-pgo", "-pkgdir", "-tags", "-trimpath", "-toolexec",
+         "-run", "-bench", "-benchmem", "-count", "-short", "-timeout", "-failfast", "-json"]
+
+def lines(*args):
+    try:
+        return $(go @args).splitlines()
+    except ShellError:
+        return []
+
+def complete(words):
+    typed = words[-1]
+    path = [w for w in words[1:-1] if not w.startswith("-")]
+    if not path:
+        return COMMANDS
+    command = path[0]
+    if typed.startswith("-"):
+        return FLAGS
+    if len(path) == 1 and command in SUBCOMMANDS:
+        return SUBCOMMANDS[command].split()
+    if command == "help":
+        return COMMANDS + TOPICS if len(path) == 1 else []
+    if command == "tool" and len(path) == 1:
+        return lines("tool")
+    if command == "env":
+        return [line.split("=")[0] for line in lines("env")]  # "GOARCH='amd64'"
+    if command in ("build", "install", "list", "test", "vet", "fmt", "generate", "doc", "clean"):
+        if not typed.startswith((".", "/", "~")):
+            return ["./..."]
+    return None  # files, or packages as paths (./cmd/...)

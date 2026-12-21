@@ -1,0 +1,29 @@
+# dd: its operands (if=, of=, bs=...), files after if= and of=, and the values of status=, conv=,
+# iflag= and oflag= (a list: after its last comma).
+import os
+
+OPERANDS = ["if=", "of=", "bs=", "ibs=", "obs=", "cbs=", "count=", "skip=", "seek=", "conv=",
+            "iflag=", "oflag=", "status="]
+VALUES = {
+    "status": ["none", "noxfer", "progress"],
+    "conv": ["ascii", "ebcdic", "ibm", "block", "unblock", "lcase", "ucase", "sparse", "swab",
+             "sync", "excl", "nocreat", "notrunc", "noerror", "fdatasync", "fsync"],
+    "iflag": ["append", "direct", "directory", "dsync", "sync", "fullblock", "nonblock", "noatime",
+              "nocache", "noctty", "nofollow", "count_bytes", "skip_bytes"],
+    "oflag": ["append", "direct", "directory", "dsync", "sync", "nonblock", "noatime", "nocache",
+              "noctty", "nofollow", "seek_bytes"],
+}
+
+def complete(words):
+    name, equal, value = words[-1].partition("=")
+    if not equal:
+        return OPERANDS
+    if name in ("if", "of"):
+        folder = value.rpartition("/")[0] + "/" if "/" in value else ""
+        try:
+            return [f"{name}={folder}{e.name}" + "/" * e.is_dir()
+                    for e in os.scandir(os.path.expanduser(folder or "."))]
+        except OSError:
+            return []
+    done = value.rpartition(",")[0]
+    return [f"{name}={done}{',' * bool(done)}{v}" for v in VALUES.get(name, [])]

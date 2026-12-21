@@ -1,0 +1,41 @@
+# find: its tests and actions after -, the values of some (-type, -user...), the command after
+# -exec, otherwise files. find's options are words of one dash (-name), so they are listed here.
+
+TESTS = """
+    -name -iname -path -ipath -regex -iregex -type -xtype -size -empty -newer -mtime -mmin
+    -atime -amin -ctime -cmin -user -group -uid -gid -nouser -nogroup -perm -links -inum
+    -samefile -readable -writable -executable -fstype -lname -ilname -maxdepth -mindepth -depth
+    -mount -xdev -follow -regextype -daystart -true -false -not -and -or
+    -print -print0 -printf -fprint -ls -fls -delete -exec -execdir -ok -okdir -prune -quit
+""".split()
+TYPES = ["b", "c", "d", "f", "l", "p", "s"]
+VALUES = {"-type": TYPES, "-xtype": TYPES,
+          "-regextype": ["emacs", "posix-awk", "posix-basic", "posix-egrep", "posix-extended"]}
+# Followed by a value prsh can't guess: a pattern, a number, a format.
+GUESS = """
+    -name -iname -path -ipath -regex -iregex -lname -ilname -size -mtime -mmin -atime -amin
+    -ctime -cmin -uid -gid -perm -links -inum -fstype -maxdepth -mindepth -printf
+""".split()
+
+def names(database):
+    return [line.split(":")[0] for line in $(getent @database).splitlines()]
+
+def complete(words):
+    before = words[-2]
+    # In -exec ... ; the command, completed as if typed alone.
+    for i in range(len(words) - 2, 0, -1):
+        if words[i] in (";", "+"):
+            break
+        if words[i] in ("-exec", "-execdir", "-ok", "-okdir"):
+            return prsh_complete(words[i + 1:])
+    if before in VALUES:
+        return VALUES[before]
+    if before == "-user":
+        return names("passwd")
+    if before == "-group":
+        return names("group")
+    if before in GUESS:
+        return []
+    if words[-1].startswith("-"):
+        return TESTS
+    return None  # files (also after -newer, -samefile...)

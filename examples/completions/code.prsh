@@ -1,0 +1,29 @@
+# code (VS Code): its options, installed extensions after --uninstall-extension and
+# --disable-extension, otherwise files. codium is linked to it.
+
+OPTIONS = """
+    -d --diff -m --merge -a --add --remove -g --goto -n --new-window -r --reuse-window -w --wait
+    --locale --user-data-dir --profile -h --help --extensions-dir --list-extensions
+    --show-versions --category --install-extension --uninstall-extension --update-extensions
+    --enable-proposed-api -v --version --verbose --log --status --prof-startup
+    --disable-extensions --disable-extension --sync --inspect-extensions
+    --inspect-brk-extensions --disable-lcd-text --disable-gpu --disable-chromium-sandbox
+    --telemetry
+""".split()
+
+EXTENSIONS = {}  # code -> installed extensions, read once (it takes a quarter of a second)
+
+def complete(words):
+    before = words[-2]
+    if before in ("--uninstall-extension", "--disable-extension", "--enable-proposed-api"):
+        if words[0] not in EXTENSIONS:
+            try:
+                EXTENSIONS[words[0]] = $(@(words[0]) --list-extensions).splitlines()
+            except ShellError:
+                return []
+        return EXTENSIONS[words[0]]
+    if before in ("--locale", "--profile", "--category", "--log", "--sync"):
+        return []
+    if words[-1].startswith("-"):
+        return OPTIONS
+    return None  # files (and a .vsix after --install-extension)

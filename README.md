@@ -299,7 +299,8 @@ Tab completes commands, files (dotfiles included) and Python names, also after `
 lists your own names) and in `@(...)` in a command. It completes only folders and programs for a
 command typed as a path (`./ru`), only folders after `cd`, job numbers after `fg` and `bg`, and
 its options after `prsh`. As in bash, a word of a command (`@name` included) gets a space after it
-once completed, unless it ends with `/` (a folder) or `=`. Python names elsewhere get nothing.
+once completed, unless it ends with `/` (a folder), `=` or `:` (`host:` for scp). Python names
+elsewhere get nothing.
 With several choices, Tab completes what they share and lists them, sorted, with files colored as
 `ls` does (from `LS_COLORS`). The arrow keys move through the list, and Enter takes one.
 
@@ -335,7 +336,9 @@ def complete(words):
   failure still raises `ShellError`), and they aren't shown by `-x`.
 
 `--no-completions` loads none. The [`examples/completions`](examples/completions) folder has
-some, for git, docker, nix, cargo, ssh, systemctl, sudo and more.
+files for about 250 programs, from ls, find and scp to apt, pip, tmux and terraform. Many share
+one file, linked under their names as in bash-completion: `ls.prsh` reads the options of most
+programs from their `--help`, and `docker.prsh` asks any program written with Go's cobra library.
 
 ### Configuration
 

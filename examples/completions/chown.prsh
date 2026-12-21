@@ -1,0 +1,18 @@
+# chown: the owner (user, or user:group after the colon), then files.
+
+OPTIONS = ["-R", "-c", "-f", "-h", "-v", "--recursive", "--changes", "--silent", "--verbose",
+           "--dereference", "--no-dereference", "--from=", "--reference=", "--preserve-root"]
+
+def names(database):
+    return [line.split(":")[0] for line in $(getent @database).splitlines()]
+
+def complete(words):
+    typed = words[-1]
+    if typed.startswith("-"):
+        return OPTIONS
+    if any(not w.startswith("-") for w in words[1:-1]) or "--reference" in typed:
+        return None  # the owner is given: files
+    user, colon, _ = typed.partition(":")
+    if colon:
+        return [user + ":" + g for g in names("group")]
+    return names("passwd")

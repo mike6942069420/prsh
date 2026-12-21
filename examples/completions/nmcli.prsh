@@ -1,0 +1,8 @@
+# nmcli (NetworkManager): asks nmcli itself. `nmcli --complete-args ...` prints the words that
+# can follow, one per line: objects, commands, connections, devices, Wi-Fi networks...
+
+def complete(words):
+    try:
+        return $(nmcli --complete-args @(words[1:])).splitlines()
+    except ShellError:
+        return []

@@ -1,0 +1,46 @@
+# ufw: its commands, and their words: the policies after default, the levels after logging,
+# the application profiles (`ufw app list`, as root) after allow, deny and app info...
+
+COMMANDS = ["enable", "disable", "reload", "default", "logging", "status", "show", "reset",
+            "allow", "deny", "reject", "limit", "delete", "insert", "prepend", "route", "app",
+            "version"]
+RULES = ["allow", "deny", "reject", "limit"]
+
+def profiles():
+    try:
+        # "Available applications:", then one indented name per line
+        return [line.strip() for line in $(ufw app list).splitlines()[1:]]
+    except ShellError:  # not root
+        return []
+
+def complete(words):
+    args = [w for w in words[1:-1] if not w.startswith("-")]
+    if words[-1].startswith("-"):
+        return ["--dry-run", "--force", "--help", "--version"]
+    if not args:
+        return COMMANDS
+    match args:
+        case ["default"]:
+            return ["allow", "deny", "reject"]
+        case ["default", _]:
+            return ["incoming", "outgoing", "routed"]
+        case ["logging"]:
+            return ["on", "off", "low", "medium", "high", "full"]
+        case ["status"]:
+            return ["verbose", "numbered"]
+        case ["show"]:
+            return ["raw", "builtins", "before-rules", "user-rules", "after-rules",
+                    "logging-rules", "listening", "added"]
+        case ["app"]:
+            return ["list", "info", "update", "default"]
+        case ["app", "info" | "update"]:
+            return profiles() + ["all"]
+        case ["delete" | "route" | "insert" | "prepend", *_] if not set(args) & set(RULES):
+            return RULES
+        case [*_, "proto"]:
+            return ["tcp", "udp", "ah", "esp", "gre", "ipv6", "igmp"]
+        case [*_, "from" | "to"]:
+            return ["any"]
+        case _ if set(args) & set(RULES):
+            return ["in", "out", "on", "from", "to", "port", "proto", "comment", "log"] + profiles()
+    return []

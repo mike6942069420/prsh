@@ -1,0 +1,21 @@
+# ninja: the targets of build.ninja (with -C and -f), its tools after -t, and its options.
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-C", "-f"):
+        return None  # a folder or a file
+    if typed.startswith("-"):
+        return ["-C", "-f", "-j", "-k", "-l", "-n", "-v", "-d", "-t", "-w", "--version", "--quiet",
+                "--verbose"]
+    chosen = []
+    for option in ("-C", "-f"):
+        if option in words[:-2]:
+            chosen += [option, words[words.index(option) + 1]]
+    try:
+        if before == "-t":
+            # "  browse  browse dependency graph in a web browser"
+            return [line.split()[0] for line in $(ninja @chosen -t list).splitlines()[1:] if line]
+        # "all: phony", "build/main.o: cc"
+        return [line.rpartition(": ")[0] for line in $(ninja @chosen -t targets all).splitlines()]
+    except ShellError:  # no build.ninja
+        return []

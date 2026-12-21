@@ -1,0 +1,31 @@
+# just: the recipes of the justfile (with -f and -d), after --show too, and its main options.
+
+OPTIONS = ["-f", "-d", "-l", "-n", "-q", "-s", "-u", "-v", "--justfile", "--working-directory",
+           "--list", "--summary", "--show", "--choose", "--dry-run", "--dump", "--edit",
+           "--evaluate", "--fmt", "--init", "--set", "--unsorted", "--variables", "--verbose",
+           "--yes", "--help", "--version"]
+
+def recipes(words):
+    # The justfile chosen on the line, as `just --summary` would see it.
+    chosen = []
+    for option in ("-f", "--justfile", "-d", "--working-directory"):
+        if option in words[:-2]:
+            chosen += [option, words[words.index(option) + 1]]
+    try:
+        return $(just @chosen --summary).split()
+    except ShellError:  # no justfile
+        return []
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    valued = ("-f", "--justfile", "-d", "--working-directory", "--set")
+    if before in valued[:4]:
+        return None  # a file or a folder
+    if typed.startswith("-"):
+        return OPTIONS
+    if before in ("-s", "--show"):
+        return recipes(words)
+    if any(not w.startswith("-") and words[i - 1] not in valued
+           for i, w in enumerate(words[1:-1], 1)):
+        return None  # a recipe's arguments
+    return recipes(words)

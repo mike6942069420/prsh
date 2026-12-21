@@ -1,0 +1,29 @@
+# usermod: groups after -g and -G (a list: after its last comma), shells after -s, folders after
+# -d, otherwise users and options. useradd is linked to it.
+
+OPTIONS = ["-a", "-c", "-d", "-e", "-f", "-g", "-G", "-l", "-L", "-m", "-p", "-r", "-s", "-u",
+           "-U", "--append", "--comment", "--home", "--expiredate", "--gid", "--groups", "--login",
+           "--lock", "--move-home", "--shell", "--uid", "--unlock", "--create-home", "--system"]
+
+def names(database):
+    return [line.split(":")[0] for line in $(getent @database).splitlines()]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before[:1] == "-" and before[1:2] != "-":
+        before = "-" + before[-1]  # -aG: the last option takes the value
+    if before in ("-g", "--gid"):
+        return names("group")
+    if before in ("-G", "--groups"):  # wheel,docker,vid
+        done = typed.rpartition(",")[0]
+        return [done + "," * bool(done) + g for g in names("group")]
+    if before in ("-s", "--shell"):
+        return [s for s in open("/etc/shells").read().split() if s.startswith("/")]
+    if before in ("-d", "--home", "-b", "--base-dir", "-k", "--skel"):
+        return None  # a folder
+    if before in ("-c", "--comment", "-e", "--expiredate", "-f", "--inactive", "-l", "--login",
+                  "-p", "--password", "-u", "--uid"):
+        return []
+    if typed.startswith("-"):
+        return OPTIONS
+    return names("passwd")

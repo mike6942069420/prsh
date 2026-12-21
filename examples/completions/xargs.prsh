@@ -1,0 +1,15 @@
+# xargs: its options, then the command it runs, completed as if typed alone.
+
+OPTIONS = ["-0", "-a", "-d", "-E", "-I", "-L", "-n", "-o", "-p", "-P", "-r", "-s", "-t", "-x",
+           "--null", "--arg-file=", "--delimiter=", "--max-args=", "--max-procs=",
+           "--no-run-if-empty", "--interactive", "--verbose", "--open-tty", "--replace="]
+
+def complete(words):
+    rest = words[1:]
+    while len(rest) > 1 and rest[0].startswith("-"):  # its options, and their values
+        rest = rest[2:] if rest[0] in ("-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s") else rest[1:]
+    if words[-2] in ("-a",):
+        return None  # a file
+    if len(rest) == 1 and rest[0].startswith("-"):
+        return OPTIONS
+    return prsh_complete(rest) if rest else []

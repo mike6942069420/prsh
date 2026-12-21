@@ -1,0 +1,14 @@
+# timeout: signals after -s, its options, then the command after the duration, completed as if
+# typed alone.
+import signal
+
+def complete(words):
+    if words[-2] in ("-s", "--signal"):
+        return [s.name[3:] for s in signal.Signals]
+    rest = words[1:]
+    while len(rest) > 1 and rest[0].startswith("-"):  # its options, and their values
+        rest = rest[2:] if rest[0] in ("-s", "-k", "--signal", "--kill-after") else rest[1:]
+    if len(rest) == 1:
+        return ["-k", "-s", "-v", "--foreground", "--kill-after=", "--preserve-status",
+                "--signal=", "--verbose"] if rest[0].startswith("-") else []  # the duration
+    return prsh_complete(rest[1:])

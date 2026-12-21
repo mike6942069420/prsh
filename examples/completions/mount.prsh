@@ -1,0 +1,36 @@
+# mount: the folders and devices of /etc/fstab and the disks, then a folder; file system types
+# after -t, options after -o (a list: after its last comma).
+import os
+
+OPTIONS = ["-a", "-B", "-f", "-L", "-l", "-M", "-n", "-o", "-r", "-R", "-t", "-U", "-v", "-w",
+           "--all", "--bind", "--fake", "--label", "--move", "--options", "--rbind", "--read-only",
+           "--source", "--target", "--types", "--uuid", "--verbose"]
+MOUNT_OPTIONS = """
+    defaults ro rw remount bind rbind noauto auto user nouser users exec noexec suid nosuid dev
+    nodev sync async atime noatime relatime nodiratime lazytime loop uid= gid= umask= fmask=
+    dmask= subvol= compress= discard nofail x-systemd.automount
+""".split()
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-t", "--types"):
+        return [line.split()[-1] for line in open("/proc/filesystems")]
+    if before in ("-o", "--options"):
+        done = typed.rpartition(",")[0]
+        return [done + "," * bool(done) + o for o in MOUNT_OPTIONS]
+    if before in ("-L", "--label"):
+        return os.listdir("/dev/disk/by-label") if os.path.isdir("/dev/disk/by-label") else []
+    if before in ("-U", "--uuid"):
+        return os.listdir("/dev/disk/by-uuid") if os.path.isdir("/dev/disk/by-uuid") else []
+    if typed.startswith("-"):
+        return OPTIONS
+    valued = ("-t", "--types", "-o", "--options", "-L", "--label", "-U", "--uuid")
+    operands = [w for i, w in enumerate(words[1:-1], 1)
+                if not w.startswith("-") and words[i - 1] not in valued]
+    if operands:
+        return None  # the folder to mount it on
+    found = ["/dev/" + d for d in os.listdir("/sys/class/block")]
+    for line in open("/etc/fstab"):
+        if line.split() and not line.lstrip().startswith("#"):
+            found += line.split()[:2]
+    return found

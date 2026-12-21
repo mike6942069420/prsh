@@ -86,8 +86,8 @@ impl Completer for Shell {
         for s in &mut found {
             s.span = Span::new(start, pos);
             // As in bash: a command, file or word is followed by a space once taken, unless more
-            // is expected after it: a directory's `/`, an option's `=`.
-            s.append_whitespace = shell && !s.value.ends_with(['/', '=']);
+            // is expected after it: a directory's `/`, an option's `=`, a host's `:` (scp).
+            s.append_whitespace = shell && !s.value.ends_with(['/', '=', ':']);
         }
         reedline::CompletionResult::fresh(found)
     }

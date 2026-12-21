@@ -1,0 +1,33 @@
+# snap: its commands, the installed snaps (from `snap list`) after remove, refresh, info..., and
+# services (from `snap services`) after start, stop, restart and logs.
+
+COMMANDS = """
+    install remove refresh revert list find info run start stop restart services logs connect
+    disconnect connections interface interfaces alias aliases unalias prefer enable disable get
+    set unset changes tasks abort ack known download pack try save saved restore forget wait
+    switch version login logout whoami help
+""".split()
+SNAPS = ("remove", "refresh", "revert", "info", "run", "enable", "disable", "get", "set",
+         "unset", "connections", "alias", "aliases", "prefer", "switch", "save", "connect",
+         "disconnect")
+
+def first_column(*args):
+    try:
+        return [line.split()[0] for line in $(snap @args).splitlines()[1:] if line]  # no header
+    except ShellError:
+        return []
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["--classic", "--channel=", "--stable", "--candidate", "--beta", "--edge",
+                "--devmode", "--dangerous", "--purge", "--all", "--help"]
+    args = [w for w in words[1:-1] if not w.startswith("-")]
+    if not args:
+        return COMMANDS
+    if args[0] in SNAPS and len(args) == 1:
+        return first_column("list")
+    if args[0] in ("start", "stop", "restart", "logs"):
+        return first_column("services")
+    if args[0] in ("install", "try", "pack", "ack"):
+        return None  # a name to find with `snap find`, or files
+    return []

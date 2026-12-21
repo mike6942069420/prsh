@@ -1,0 +1,28 @@
+# curl: all its options, read once from `curl --help all`, methods after -X, and files after the
+# options that take one (-o, -T, --cacert...).
+import re
+
+OPTIONS = {}  # "--output" -> "<file>", "" when it takes no value
+METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+def options():
+    if not OPTIONS:
+        # " -o, --output <file>   Write to file instead of stdout"
+        line = r"^ (?:(-\w), )?\s*(--[\w.-]+)(?: (<[^>]*>))?"
+        for m in re.finditer(line, $(curl --help all), re.M):
+            for name in m[1], m[2]:
+                if name:
+                    OPTIONS[name] = m[3] or ""
+    return OPTIONS
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-X", "--request"):
+        return METHODS
+    value = options().get(before)
+    if value:
+        # <file>, <filename>, <path>, <dir>: files; other values: nothing to guess
+        return None if re.search(r"file|path|dir", value) else []
+    if typed.startswith("-"):
+        return list(options())
+    return None  # a URL, or files after -F name=@

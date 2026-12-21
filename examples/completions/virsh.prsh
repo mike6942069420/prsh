@@ -1,0 +1,40 @@
+# virsh (libvirt): its commands (from `virsh help`, read once), then virtual machines (domains),
+# networks after net-*, and storage pools after pool-*. -c picks the connection, which the
+# lists use too (qemu:///system or qemu:///session).
+import re
+
+COMMANDS = []
+NO_DOMAIN = ("list", "help", "connect", "define", "create", "capabilities", "hostname",
+             "nodeinfo", "uri", "version", "sysinfo", "net-list", "pool-list", "net-define",
+             "pool-define", "net-create", "pool-create")
+
+def names(connection, *args):
+    try:
+        return $(virsh @connection @args --name).split()
+    except ShellError:
+        return []
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-c", "--connect"):
+        return ["qemu:///system", "qemu:///session"]
+    connection = []
+    for option in ("-c", "--connect"):
+        if option in words[:-2]:
+            connection = [option, words[words.index(option) + 1]]
+    args = [w for w in words[1:-1] if not w.startswith("-") and w not in connection]
+    if typed.startswith("-"):
+        return ["-c", "--connect", "-r", "--readonly", "-q", "--quiet", "-d", "--debug", "--all",
+                "--help", "--version"]
+    if not args:
+        if not COMMANDS:
+            # "    attach-device                  attach device from an XML file"
+            COMMANDS.extend(re.findall(r"^    ([a-z][\w-]*)", $(virsh help), re.M))
+        return COMMANDS
+    if len(args) > 1 or args[0] in NO_DOMAIN:
+        return None  # files (define, an XML file), or arguments prsh can't guess
+    if args[0].startswith("net-"):
+        return names(connection, "net-list", "--all")
+    if args[0].startswith(("pool-", "vol-")):
+        return names(connection, "pool-list", "--all")
+    return names(connection, "list", "--all")

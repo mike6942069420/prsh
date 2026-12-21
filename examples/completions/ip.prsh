@@ -1,0 +1,54 @@
+# ip (iproute2): its objects (also shortened, as `ip a`), their commands, network interfaces
+# (from /sys/class/net) and namespaces (from /run/netns), and the command after `netns exec`.
+import os
+
+# In ip's order: a shortened object is the first that starts with it (a: address, r: route).
+OBJECTS = """
+    address addrlabel link route rule neighbour ntable netns netconf nexthop maddress mroute
+    monitor mptcp tunnel tuntap token tcp_metrics vrf xfrm stats l2tp fou macsec sr ioam
+""".split()
+COMMANDS = {
+    "address": "show add change replace del flush save restore showdump",
+    "link": "show add delete set xstats afstats property",
+    "route": "show list get add append change replace del flush save restore",
+    "rule": "show list add del flush save restore",
+    "neighbour": "show add del change replace flush get",
+    "netns": "list add attach set delete identify pids exec monitor list-id",
+    "tuntap": "show list add del",
+    "monitor": "all address link route rule neigh netconf nexthop",
+}
+OPTIONS = ["-4", "-6", "-a", "-all", "-br", "-brief", "-c", "-color", "-d", "-details", "-h",
+           "-human", "-j", "-json", "-n", "-netns", "-o", "-oneline", "-p", "-pretty", "-r",
+           "-resolve", "-s", "-stats", "-t", "-timestamp"]
+LINK_TYPES = """
+    bond bridge dummy geneve gre gretap ifb ipip ipvlan macsec macvlan macvtap netkit nlmon sit
+    veth vcan vlan vrf vti vxlan wireguard xfrm
+""".split()
+
+def interfaces():
+    return os.listdir("/sys/class/net")
+
+def namespaces():
+    return os.listdir("/run/netns") if os.path.isdir("/run/netns") else []
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-n", "-netns"):
+        return namespaces()
+    rest = [w for w in words[1:-1] if not w.startswith("-") and w not in namespaces()]
+    if not rest:
+        return OPTIONS if typed.startswith("-") else OBJECTS
+    obj = next((o for o in OBJECTS if o.startswith(rest[0])), rest[0])
+    if len(rest) == 1:
+        return COMMANDS.get(obj, "show add del set help").split()
+    command = rest[1]
+    if obj == "netns":
+        if command == "exec" and len(rest) >= 3:  # ip netns exec NAME command...
+            return prsh_complete(words[words.index(rest[2]) + 1:])
+        return namespaces()
+    if before in ("dev", "master", "link", "peer") or (obj == "link" and len(rest) == 2):
+        return interfaces()
+    if before == "type":
+        return LINK_TYPES
+    return ["dev", "up", "down", "type", "master", "nomaster", "mtu", "name", "via", "table",
+            "metric", "src", "proto", "scope", "lladdr"] + interfaces()

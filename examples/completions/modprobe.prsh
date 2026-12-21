@@ -1,0 +1,24 @@
+# modprobe: the kernel's modules, read from modules.dep, or the loaded ones (from /proc/modules)
+# after -r. modinfo is linked to it, and rmmod, which lists the loaded ones.
+import os
+
+OPTIONS = ["-a", "-c", "-D", "-f", "-i", "-n", "-q", "-r", "-v", "--all", "--dry-run",
+           "--first-time", "--force", "--quiet", "--remove", "--show-depends", "--verbose"]
+
+def modules():
+    release = os.uname().release
+    for folder in ("/lib/modules", "/run/booted-system/kernel-modules/lib/modules"):  # NixOS
+        try:
+            # "kernel/fs/ext4/ext4.ko.xz: kernel/..." -> ext4
+            return [line.split(":")[0].rpartition("/")[2].split(".")[0]
+                    for line in open(f"{folder}/{release}/modules.dep")]
+        except OSError:
+            pass
+    return []
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return OPTIONS
+    if os.path.basename(words[0]) == "rmmod" or {"-r", "--remove"} & set(words):
+        return [line.split()[0] for line in open("/proc/modules")]
+    return modules()

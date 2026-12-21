@@ -1,0 +1,44 @@
+# tmux: its commands (and their short names), each command's flags, and sessions and windows
+# after -t and -s. tmux lists its commands itself, with their usage.
+import re
+
+COMMANDS = {}  # name or alias -> usage: "[-dErx] [-c working-directory] [-t target-session]"
+
+def commands():
+    if not COMMANDS:
+        for line in $(tmux list-commands).splitlines():
+            # "attach-session (attach) [-dErx] ..."
+            m = re.match(r"(\S+)(?: \((\S+)\))? ?(.*)", line)
+            COMMANDS[m[1]] = m[3]
+            if m[2]:
+                COMMANDS[m[2]] = m[3]
+    return COMMANDS
+
+def targets(server):
+    """Sessions and windows, of the server that tmux's own options (-L, -S) name."""
+    try:
+        sessions = $(tmux @server list-sessions -F "#S").splitlines()
+        return sessions + $(tmux @server list-windows -a -F "#S:#I").splitlines()
+    except ShellError:  # no server
+        return []
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    i = 1
+    while i < len(words) - 1 and words[i].startswith("-"):  # tmux's own options
+        i += 2 if words[i] in ("-c", "-f", "-L", "-S", "-T") else 1
+    if before in ("-f", "-S"):
+        return None  # a file
+    if i == len(words) - 1:
+        return ["-2", "-C", "-c", "-D", "-f", "-L", "-l", "-N", "-S", "-T", "-u", "-V", "-v"] \
+            if typed.startswith("-") else commands()
+    usage = commands().get(words[i], "")
+    if before in ("-t", "-s"):
+        return targets(words[1:i])
+    if before == "-c" or words[i] in ("source-file", "source", "load-buffer", "loadb"):
+        return None  # a folder or a file
+    if typed.startswith("-"):
+        # "[-dErx]" gives -d -E -r -x, "[-c working-directory]" gives -c
+        letters = re.findall(r"\[-(\w+)\]", usage) + re.findall(r"\[-(\w) ", usage)
+        return ["-" + c for c in "".join(letters)]
+    return []

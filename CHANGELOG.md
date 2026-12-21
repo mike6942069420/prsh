@@ -3,6 +3,14 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.7.1 (2026-12-21)
+- The Nix package no longer fails to build now and then on a busy machine: the tests typed keys
+  before the shell was ready for them.
+- Tab adds no space after a word ending with `:`, so `scp host:` goes on with the host's files.
+- `examples/completions`: about 230 more programs, from ls, find, scp, ip and mount to apt,
+  pacman, pip, rustup, tmux, gpg, terraform and aws. Programs that share a file are linked to it:
+  `ls.prsh` reads the options and commands of most programs from their `--help`.
+
 ## 0.7.0 (2026-12-20)
 - `-x` prints each command to stderr before it runs, expanded and quoted.
 - `-i` starts the interactive shell after a script or `-c`, in its namespace, without

@@ -1,0 +1,41 @@
+# flatpak: its commands, then the installed applications after run, uninstall, info..., the
+# remotes and their applications (from flatpak's cache) after install, and remotes where
+# remotes go.
+
+COMMANDS = """
+    install update uninstall mask pin list info history config repair create-usb search run
+    override make-current enter ps kill documents document-export document-unexport
+    document-info permissions permission-remove permission-set permission-show
+    permission-reset remotes remote-add remote-modify remote-delete remote-ls remote-info
+    build-init build build-finish build-export build-bundle build-import-bundle build-sign
+    build-update-repo build-commit-from spawn
+""".split()
+APPS = ("run", "uninstall", "info", "update", "override", "make-current", "kill", "enter",
+        "permission-reset", "permission-show", "document-export")
+REMOTES = ("remote-modify", "remote-delete", "remote-ls", "remote-info")
+
+def lines(*args):
+    try:
+        return $(flatpak @args).split()
+    except ShellError:
+        return []
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-y", "-v", "--user", "--system", "--app", "--runtime", "--noninteractive",
+                "--assumeyes", "--columns=", "--help", "--version"]
+    args = [w for w in words[1:-1] if not w.startswith("-")]
+    if not args:
+        return COMMANDS
+    command = args[0]
+    if command in APPS and len(args) == 1:
+        return lines("list", "--columns=application", *(["--app"] if command == "run" else []))
+    if command in REMOTES and len(args) == 1:
+        return lines("remotes", "--columns=name")
+    if command == "install":
+        # flatpak install [remote] app...
+        return lines("remotes", "--columns=name") * (len(args) == 1) + \
+            lines("remote-ls", "--cached", "--app", "--columns=application")
+    if command == "run":
+        return None  # the application's arguments: files
+    return []

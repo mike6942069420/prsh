@@ -1,0 +1,32 @@
+# ping: host names, from ~/.ssh/config, ~/.ssh/known_hosts and /etc/hosts. This file works for
+# any command whose argument is a host, and traceroute, mtr, host, dig (@server too), whois, nc,
+# telnet, mosh, sftp, ssh-copy-id... are linked to it.
+import os, re
+
+def hosts():
+    found = []
+    ssh = os.path.expanduser("~/.ssh")
+    try:
+        for line in open(os.path.join(ssh, "config")):
+            if m := re.match(r"\s*Host\s+(.*)", line, re.I):
+                found += [h for h in m[1].split() if not any(c in h for c in "*?!")]
+    except OSError:
+        pass
+    try:
+        for line in open(os.path.join(ssh, "known_hosts")):
+            if line.strip() and not line.startswith(("|", "#", "@")):  # | : a hashed name
+                for h in line.split()[0].split(","):
+                    found.append(re.sub(r"^\[(.*)\]:\d+$", r"\1", h))  # [host]:port
+    except OSError:
+        pass
+    try:
+        for line in open("/etc/hosts"):
+            found += line.split("#")[0].split()[1:]  # the address, then its names
+    except OSError:
+        pass
+    return found
+
+def complete(words):
+    # "user@host" (mosh, sftp), "@server" (dig)
+    user, at, _ = words[-1].rpartition("@")
+    return [user + at + h for h in hosts()]

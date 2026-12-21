@@ -1,0 +1,26 @@
+# pnpm: its commands and the scripts of the nearest package.json (pnpm runs them by name too,
+# as `pnpm build`), then scripts after `pnpm run`.
+import json, os
+
+COMMANDS = """
+    add audit bin cache ci config create dedupe deploy dlx doctor env exec fetch import init
+    install install-test licenses link list outdated pack patch patch-commit prune publish rebuild
+    remove root run self-update server setup start store test unlink update why
+""".split()
+
+def scripts():
+    folder = os.getcwd()
+    while True:
+        path = os.path.join(folder, "package.json")
+        if os.path.isfile(path):
+            return list(json.load(open(path)).get("scripts", {}))
+        if folder == "/":
+            return []
+        folder = os.path.dirname(folder)
+
+def complete(words):
+    if len(words) == 2:
+        return COMMANDS + scripts()
+    if words[1] == "run" and len(words) == 3:
+        return scripts()
+    return None  # files

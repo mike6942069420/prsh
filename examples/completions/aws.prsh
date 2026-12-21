@@ -1,0 +1,12 @@
+# aws: asks aws_completer, which the AWS CLI installs next to aws, the way bash's
+# `complete -C aws_completer aws` does: with COMP_LINE (the line up to the cursor) and
+# COMP_POINT in its environment, it prints the completions, one per line.
+
+def complete(words):
+    line = " ".join(words)
+    settings = [f"COMP_LINE={line}", f"COMP_POINT={len(line)}"]
+    try:
+        out = $(env @settings aws_completer)
+    except ShellError:
+        return []
+    return [w.strip() for w in out.splitlines() if w.strip()]

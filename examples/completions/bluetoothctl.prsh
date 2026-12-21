@@ -1,0 +1,24 @@
+# bluetoothctl: its commands (from `bluetoothctl help`, read once), the known devices after
+# connect, pair, remove..., and on or off after power, scan...
+import re
+
+DEVICE = ("connect", "disconnect", "pair", "cancel-pairing", "remove", "trust", "untrust",
+          "block", "unblock", "info", "select")
+SWITCH = ("power", "pairable", "discoverable", "scan", "agent", "advertise")
+COMMANDS = []
+
+def complete(words):
+    args = [w for w in words[1:-1] if not w.startswith("-")]
+    if not args:
+        if not COMMANDS:
+            text = re.sub(r"\x1b\[[\d;]*m", "", $(bluetoothctl help))  # without colors
+            # "connect [dev]          Connect a device"; "menu advertise  Advertise Options..."
+            COMMANDS.extend(re.findall(r"^([a-z][\w-]*)\s", text, re.M))
+        return COMMANDS
+    if args[0] in DEVICE:
+        # "Device DD:D4:63:5B:7A:E0 MX Master 4": the address
+        return [line.split()[1] for line in $(bluetoothctl devices).splitlines()
+                if line.startswith("Device ")]
+    if args[0] in SWITCH:
+        return ["on", "off"]
+    return []

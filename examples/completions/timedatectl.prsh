@@ -1,0 +1,22 @@
+# timedatectl: its commands, time zones after set-timezone (`timedatectl list-timezones`), true
+# or false after set-ntp and set-local-rtc, and its options.
+
+COMMANDS = ["status", "show", "set-time", "set-timezone", "list-timezones", "set-local-rtc",
+            "set-ntp", "timesync-status", "show-timesync", "ntp-servers", "revert"]
+ZONES = []  # read once
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-a", "-H", "-M", "-p", "-P", "--all", "--host=", "--machine=", "--monitor",
+                "--no-ask-password", "--no-pager", "--property=", "--value", "--help",
+                "--version", "--adjust-system-clock"]
+    args = [w for w in words[1:-1] if not w.startswith("-")]
+    if not args:
+        return COMMANDS
+    if args[0] == "set-timezone" and len(args) == 1:
+        if not ZONES:
+            ZONES.extend($(timedatectl list-timezones).splitlines())
+        return ZONES
+    if args[0] in ("set-ntp", "set-local-rtc") and len(args) == 1:
+        return ["true", "false"]
+    return []

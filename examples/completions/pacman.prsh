@@ -1,0 +1,47 @@
+# pacman (Arch): its operations (-S, -R, -Q...), their options, then packages: those of the
+# repositories (and groups) after -S, the installed ones after -R and -Q, files after -U.
+# yay and paru, which take pacman's options, are linked to it.
+
+OPERATIONS = ["-S", "-R", "-Q", "-U", "-D", "-F", "-T", "-V", "-h", "--sync", "--remove",
+              "--query", "--upgrade", "--database", "--files", "--deptest", "--version", "--help"]
+OPTIONS = {
+    "S": "-c -d -g -i -l -p -q -s -u -w -y --clean --groups --info --list --needed --noconfirm "
+         "--print --quiet --search --sysupgrade --downloadonly --refresh --asdeps --asexplicit "
+         "--overwrite --ignore",
+    "R": "-c -d -n -p -s -u --cascade --nodeps --nosave --print --recursive --unneeded "
+         "--noconfirm",
+    "Q": "-c -d -e -g -i -k -l -m -n -o -p -q -s -t -u --changelog --deps --explicit --groups "
+         "--info --check --list --foreign --native --owns --file --quiet --search --unrequired "
+         "--upgrades",
+    "U": "-d -p --asdeps --asexplicit --needed --noconfirm --overwrite",
+}
+LONG = {"--sync": "S", "--remove": "R", "--query": "Q", "--upgrade": "U", "--database": "D",
+        "--files": "F", "--deptest": "T"}
+
+def lines(*command):
+    try:
+        return $(@command).splitlines()
+    except ShellError:
+        return []
+
+def operation(words):
+    """S for -Syu or --sync, R for -Rns..."""
+    for word in words[1:-1]:
+        if word in LONG:
+            return LONG[word]
+        if word[:1] == "-" and word[1:2] != "-":
+            if found := [c for c in word[1:] if c in "SRQUDFT"]:
+                return found[0]
+    return None
+
+def complete(words):
+    typed, op = words[-1], operation(words)
+    if op is None:
+        return OPERATIONS
+    if typed.startswith("-"):
+        return OPTIONS.get(op, "").split()
+    if op == "S":
+        return lines("pacman", "-Slq") + lines("pacman", "-Sgq")
+    if op in ("R", "Q", "D"):
+        return lines("pacman", "-Qq")
+    return None  # files (-U package files, -F)

@@ -1,0 +1,38 @@
+# dnf (Fedora, RHEL): its commands, then packages: the installed ones (`rpm -qa`) after remove,
+# reinstall..., those available (from dnf's cache, without downloading) after install, info...
+# yum is linked to it.
+
+COMMANDS = """
+    install remove reinstall upgrade update downgrade search info list provides repoquery
+    autoremove check-upgrade clean distro-sync group history makecache mark module repolist swap
+    advisory builddep download leaves versionlock
+""".split()
+INSTALLED = ("remove", "erase", "reinstall", "downgrade", "upgrade", "update", "mark", "swap")
+OPTIONS = """
+    -y -q -v -C -x --assumeyes --assumeno --quiet --verbose --cacheonly --exclude --refresh
+    --best --nobest --allowerasing --skip-broken --enablerepo --disablerepo --repo --releasever
+    --downloadonly --nogpgcheck --installed --available --help
+""".split()
+
+def lines(*command):
+    try:
+        return [line for line in $(@command).splitlines() if line]
+    except ShellError:
+        return []
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("--enablerepo", "--disablerepo", "--repo"):
+        return [line.split()[0] for line in lines("dnf", "repolist", "--all", "-C", "-q")[1:]]
+    if typed.startswith("-"):
+        return OPTIONS
+    command = next((w for w in words[1:-1] if not w.startswith("-")), None)
+    if command is None:
+        return COMMANDS
+    if command in INSTALLED:
+        return lines("rpm", "-qa", "--qf", "%{NAME}\n")
+    if typed.startswith((".", "/", "~")):
+        return None  # an .rpm file
+    if not typed:
+        return []  # tens of thousands: type a letter first
+    return lines("dnf", "repoquery", "-C", "-q", "--qf", "%{name}\n", typed + "*")

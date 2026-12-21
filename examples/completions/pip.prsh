@@ -1,0 +1,48 @@
+# pip: its commands, their main options, and the packages installed next to pip after uninstall,
+# show and download (read from the site-packages folder pip itself is in). pip3 is linked to it.
+import os, re
+
+COMMANDS = """
+    install download uninstall freeze inspect list show check config search cache index wheel
+    hash completion debug help lock
+""".split()
+OPTIONS = {
+    "install": "-r -c -e -U -t -i -q -v --requirement --constraint --editable --upgrade --user "
+               "--target --pre --no-deps --force-reinstall --index-url --extra-index-url "
+               "--no-cache-dir --break-system-packages --dry-run",
+    "uninstall": "-r -y --requirement --yes --break-system-packages",
+    "list": "-o -u -e -l --outdated --uptodate --editable --local --user --format --not-required",
+    "show": "-f --files",
+    "download": "-r -d --requirement --dest --no-deps --platform --python-version --only-binary",
+}
+FOLDERS = {}  # pip -> its site-packages folder
+
+def installed(pip):
+    if pip not in FOLDERS:
+        # "pip 25.1 from /usr/lib/python3/site-packages/pip (python 3.13)"
+        try:
+            FOLDERS[pip] = os.path.dirname($(@pip --version).split(" from ")[1].rsplit(" (", 1)[0])
+        except (ShellError, IndexError):
+            FOLDERS[pip] = ""
+    try:
+        names = os.listdir(FOLDERS[pip] or ".")
+    except OSError:
+        return []
+    # requests-2.32.3.dist-info -> requests
+    return [m[1] for n in names if (m := re.match(r"(.+?)-[^-]+\.dist-info$", n))]
+
+def complete(words):
+    command = next((w for w in words[1:-1] if not w.startswith("-")), None)
+    before, typed = words[-2], words[-1]
+    if command is None:
+        return ["-h", "-V", "-q", "-v", "--help", "--version", "--python"] \
+            if typed.startswith("-") else COMMANDS
+    if before in ("-r", "-c", "--requirement", "--constraint", "-t", "--target", "-d", "--dest"):
+        return None  # a file or a folder
+    if typed.startswith("-"):
+        return OPTIONS.get(command, "").split() + ["-h", "--help"]
+    if command in ("uninstall", "show", "download"):
+        return installed(words[0])
+    if command == "help":
+        return COMMANDS
+    return None  # files (install ./folder, a wheel...)

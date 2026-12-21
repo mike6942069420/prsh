@@ -1,0 +1,32 @@
+# openssl: its commands, then each command's options (from `openssl COMMAND -help`, read once),
+# files after those that take one (-in infile, -out outfile...), PEM or DER after -inform...
+import re
+
+HELPS = {}  # command -> {"-in": "infile", "-noout": ""}
+
+def options(command):
+    if command not in HELPS:
+        try:
+            text = $(openssl @command -help 2>&1)
+        except ShellError as e:
+            text = e.out or ""
+        # " -in infile    Certificate input", " -noout   No output"
+        HELPS[command] = dict(re.findall(r"^ (-[\w-]+)(?: (\w+))?", text, re.M))
+    return HELPS[command]
+
+def complete(words):
+    if len(words) == 2:
+        try:
+            return $(openssl list -1 -commands).split()
+        except ShellError:
+            return []
+    value = options(words[1]).get(words[-2])
+    if value == "format":
+        return ["PEM", "DER"]
+    if value and ("file" in value or "dir" in value):
+        return None
+    if value:
+        return []  # a value prsh can't guess
+    if words[-1].startswith("-"):
+        return list(options(words[1]))
+    return None  # files

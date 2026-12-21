@@ -1,0 +1,21 @@
+# su: users, shells after -s (from /etc/shells), and its options.
+
+OPTIONS = ["-", "-c", "-g", "-G", "-l", "-m", "-p", "-P", "-s", "-w", "--command=", "--group=",
+           "--login", "--preserve-environment", "--pty", "--shell=", "--whitelist-environment="]
+
+def shells():
+    return [s for s in open("/etc/shells").read().split() if s.startswith("/")]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in ("-s", "--shell"):
+        return shells()
+    if typed.startswith("--shell="):
+        return ["--shell=" + s for s in shells()]
+    if before in ("-c", "--command", "-w", "--whitelist-environment"):
+        return []
+    if before in ("-g", "-G", "--group"):
+        return [line.split(":")[0] for line in $(getent group).splitlines()]
+    if typed.startswith("-"):
+        return OPTIONS
+    return [line.split(":")[0] for line in $(getent passwd).splitlines()]

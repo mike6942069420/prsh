@@ -1,0 +1,25 @@
+# bun: its commands and the scripts of the nearest package.json (bun runs them by name too, as
+# `bun build`), then scripts and files after `bun run`.
+import json, os
+
+COMMANDS = """
+    add audit build create exec info init install link outdated patch pm publish remove repl run
+    test unlink update upgrade why x
+""".split()
+
+def scripts():
+    folder = os.getcwd()
+    while True:
+        path = os.path.join(folder, "package.json")
+        if os.path.isfile(path):
+            return list(json.load(open(path)).get("scripts", {}))
+        if folder == "/":
+            return []
+        folder = os.path.dirname(folder)
+
+def complete(words):
+    if len(words) == 2:
+        return COMMANDS + scripts()
+    if words[1] == "run" and len(words) == 3:
+        return scripts() + [e.name for e in os.scandir() if e.name.endswith((".js", ".ts"))]
+    return None  # files

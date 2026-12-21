@@ -1,0 +1,22 @@
+# screen: the sessions (from `screen -ls`) after -r, -x, -d, -R..., and its options.
+import re
+
+def sessions():
+    try:
+        out = $(screen -ls)
+    except ShellError as e:  # screen -ls fails when no session is detached
+        out = e.out or ""
+    # "\t12345.pts-0.host\t(Detached)" -> 12345.pts-0.host, and pts-0.host
+    found = re.findall(r"^\t(\d+)\.(\S+)", out, re.M)
+    return [f"{pid}.{name}" for pid, name in found] + [name for _, name in found]
+
+def complete(words):
+    before = words[-2]
+    if before in ("-r", "-x", "-d", "-D", "-R", "-RR", "-dr", "-Dr", "-rd", "-S", "-X"):
+        return sessions() if before not in ("-S",) else []
+    if before in ("-c", "-L", "-Logfile"):
+        return None  # a file
+    if words[-1].startswith("-"):
+        return ["-a", "-A", "-c", "-d", "-D", "-dmS", "-h", "-L", "-Logfile", "-ls", "-list", "-m",
+                "-q", "-r", "-R", "-RR", "-S", "-t", "-U", "-wipe", "-x", "-X"]
+    return prsh_complete(words[-1:])  # a command to run in a new session

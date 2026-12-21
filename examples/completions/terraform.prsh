@@ -1,0 +1,14 @@
+# terraform: asks terraform itself, the way bash's `complete -C terraform terraform` does: run
+# with COMP_LINE (the line up to the cursor) in its environment, it prints its completions, one
+# per line, instead of running. This file works for any program completed that way, and tofu,
+# vault, consul, nomad and packer are linked to it.
+
+def complete(words):
+    line = " ".join(words)
+    settings = [f"COMP_LINE={line}", f"COMP_POINT={len(line)}"]
+    try:
+        # As bash runs it: its arguments are the program, the word typed and the one before.
+        out = $(env @settings @(words[0]) @(words[0]) @(words[-1]) @(words[-2]))
+    except ShellError:
+        return []
+    return [w.strip() for w in out.splitlines() if w.strip()]

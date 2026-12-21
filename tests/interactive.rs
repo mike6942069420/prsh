@@ -147,7 +147,31 @@ impl Pty {
         }
     }
 
+    /// Types `s` once the line editor reads, which it does with the terminal in raw mode. Typed
+    /// in cooked mode (a command still running, the next prompt not drawn yet: a slow machine),
+    /// Ctrl-U, Ctrl-R or Ctrl-D would be the kernel's, and the rest would be echoed.
+    #[track_caller]
     fn send(&mut self, s: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            // On a pty's master, Linux gives the terminal's modes, as the shell set them.
+            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(self.fd, &mut t) } == 0 && t.c_lflag & libc::ICANON == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "the shell isn't reading, to type {s:?}; output:\n{}",
+                &self.out[self.seen..]
+            );
+            self.read_for(Duration::from_millis(10));
+        }
+        self.send_now(s);
+    }
+
+    /// Types `s` at once: for a running command (Ctrl-C to `sleep`, a script read from the
+    /// terminal).
+    fn send_now(&mut self, s: &str) {
         unsafe { libc::write(self.fd, s.as_ptr().cast(), s.len()) };
     }
 
@@ -311,24 +335,23 @@ fn ctrl_c_and_ctrl_z() {
     let mut p = Pty::start("signals", &[]);
     p.line("$(sleep 30)");
     p.pause(300);
-    p.send("\x03");
+    p.send_now("\x03");
     p.expect("^C\n[tester@"); // no traceback: the prompt comes back
     p.line("print('after' + ' sleep')");
     p.expect("after sleep");
     // Ctrl-Z and Ctrl-\\ don't stop or kill the shell while it runs Python code.
     p.line("while True: pass");
-    p.send("\r");
     p.pause(300);
-    p.send("\x1a\x1c");
+    p.send_now("\x1a\x1c");
     p.pause(300);
-    p.send("\x03");
+    p.send_now("\x03");
     p.expect("^C\n[tester@"); // no traceback: the prompt comes back
     // Programs get the default signals, as in a script.
     p.line("$(grep -E '^Sig(Blk|Ign)' /proc/self/status)");
     p.expect("SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n");
     p.line("$(sleep 1)");
     p.pause(300);
-    p.send("\x1a");
+    p.send_now("\x1a");
     p.expect("[1] stopped  sleep 1");
     p.line("$jobs");
     p.expect("[1] sleep 1");
@@ -342,12 +365,13 @@ fn ctrl_c_and_ctrl_z() {
     p.expect("[1] done  sleep 0.2 &");
     // A prsh whose output is captured isn't interactive: it reads a script from the terminal.
     p.line(&format!("x = $({})", env!("CARGO_BIN_EXE_prsh")));
-    p.line("print(41 + 1)");
-    p.send("\x04");
+    p.send_now("print(41 + 1)\r");
+    p.expect("print(41 + 1)\n");
+    p.send_now("\x04");
     p.line("print(repr(x))");
     p.expect("'42'");
     p.line(&format!("x = $({})", env!("CARGO_BIN_EXE_prsh")));
-    p.send("\x03");
+    p.send_now("\x03");
     p.expect("^C\n[tester@"); // Ctrl-C stops it too
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
@@ -549,11 +573,17 @@ fn reverse_search() {
     p.expect("loop 2");
     // Lines run in this session are searched too.
     p.line("print('ne' + 'w')");
+    p.expect("new\n");
     p.send("\x12ne\r\r");
     p.expect("new\n");
-    // Up and Down walk the history; Ctrl-C drops the line.
-    p.send("\x1b[A\x1b[A\x1b[B");
-    p.expect("print('ne' + 'w')");
+    // Up and Down walk the history, a block's lines first (the cursor comes on the first); Ctrl-C
+    // drops the line.
+    p.send("\x1b[A");
+    p.expect(":~]@ print('ne' + 'w')");
+    p.send("\x1b[A");
+    p.expect(":~]@ for i in [1, 2]:\n    print('loop', i)");
+    p.send("\x1b[B\x1b[B");
+    p.expect(":~]@ print('ne' + 'w')");
     p.send("\x03");
     p.pause(200);
     p.send("\x04");
@@ -604,7 +634,7 @@ fn interactive_after_a_script() {
     );
     p.expect("+ echo from script\nfrom script\n");
     p.pause(200);
-    p.send("\x03");
+    p.send_now("\x03");
     p.expect("no newline");
     p.ready();
     assert!(!p.out.contains("rcran"), "{}", p.out);
@@ -628,6 +658,8 @@ def complete(words):
         f.write(repr(words))
     if words[-1].startswith('-'):
         return ['--verbose', '--level=', '--verbose']
+    if words[-1].startswith('srv'):
+        return ['srv:']
     if len(words) == 2:
         return iter(['start', 'stop', 'my branch', 'status'])
     if words[1] == 'run':
@@ -707,13 +739,17 @@ def complete(words):
     p.send(&format!("{clear}$(tool \"my b\t"));
     words(&mut p, "['tool', 'my b']");
     p.expect(":~]@ $(tool my\\ branch ");
-    // Sorted without duplicates: one candidate left, taken at once; none after `=`.
+    // Sorted without duplicates: one candidate left, taken at once; no space after `=` or `:`.
     p.send(&format!("{clear}$(tool --v\t"));
     p.expect(":~]@ $(tool --verbose ");
     p.send("--l\t");
     p.expect("--verbose --level=");
     p.send("3");
     p.expect("--verbose --level=3");
+    p.send(" srv\t");
+    p.expect("--verbose --level=3 srv:");
+    p.send("/tmp");
+    p.expect("--verbose --level=3 srv:/tmp");
     // It can run commands, which leave the terminal as it is: the keys that follow still work.
     p.send(&format!("{clear}$(tool run j\t"));
     p.expect(":~]@ $(tool run job-");
@@ -1065,7 +1101,7 @@ fn custom_prompt() {
     p.line("import time; slow = [1]");
     p.line("sys.ps1 = type('S', (), {'__str__': lambda s: slow and slow.pop() and time.sleep(5) or 'quick> '})()");
     p.pause(300);
-    p.send("\x03");
+    p.send_now("\x03");
     p.expect("^C\n");
     p.expect(":~]@ ");
     p.line("pass");

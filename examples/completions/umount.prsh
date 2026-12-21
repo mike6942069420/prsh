@@ -1,0 +1,13 @@
+# umount: what is mounted, read from /proc/self/mounts.
+import re
+
+def complete(words):
+    if words[-1].startswith("-"):
+        return ["-a", "-f", "-l", "-R", "-r", "-t", "-v", "--all", "--force", "--lazy",
+                "--recursive", "--types"]
+    found = []
+    for line in open("/proc/self/mounts"):
+        device, point = line.split()[:2]
+        found += [device, point] if device.startswith("/") else [point]
+    # a space is written \040
+    return [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), f) for f in found]

@@ -1,0 +1,54 @@
+# ls: its options, read from `ls --help`. This file works for most programs: those whose --help
+# lists their options one per line ("  -a, --all  ...", as GNU's, clap's, Go's and Python's
+# argparse do), and many are linked to it (cp, grep, tar, uv...: examples/README.md lists them).
+# When the help has a section of commands ("Commands:", "Available Commands:"...), the first word
+# completes them, and the options after a command are read from `program command --help`, as are
+# the commands below it (`uv pip install`). Each help is read once, then kept until the shell
+# ends.
+import re
+
+ESCAPES = re.compile(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[\d;]*m")  # colors, links
+TITLE = re.compile(r" {0,2}[^\s-].*:$")  # "Options:", "  Commands:"
+# "  -a, --all   do not ignore...", "-c cmd : program...": the options before the description
+OPTIONS = re.compile(r"\s*(-\S.*?)(\s\s|\s:|$)")
+OPTION = re.compile(r"(?<![\w-])(--?[\w?](?:[\w.-]*\w)?)(\[?=)?")  # "-a", "--size=", "--color[="
+# "  run     Run a command", "\tbuild  compile...", "  [status]  Show...", "    - add"
+COMMAND = re.compile(r"(?: {1,8}|\t)(?:- )?\[?([a-z][\w:-]*)\]?(\s|,|$)")
+
+HELPS = {}  # (program, command...) -> (commands, options)
+
+def read(path):
+    if path not in HELPS:
+        try:
+            text = $(@path --help 2>&1)
+        except ShellError as e:  # some print their help and fail
+            text = e.out or ""
+        commands, options, in_commands = [], [], False
+        for line in ESCAPES.sub("", text).splitlines():
+            if TITLE.match(line):
+                # "Commands:", "systemd-timesyncd Commands:", "The commands are:", but not
+                # "use one of these commands:" (rm) or "to run a new command:" (taskset)
+                in_commands = bool(re.search(r"Commands|^\s*[A-Z].*\bcommands\b", line))
+            if m := OPTIONS.match(line):
+                for name, value in OPTION.findall(m[1]):
+                    options += [name] if value != "=" else []  # "--color[=WHEN]" gives both
+                    options += [name + "="] if value else []
+            elif in_commands and (m := COMMAND.match(line)):
+                commands.append(m[1])
+        HELPS[path] = (commands, options)
+    return HELPS[path]
+
+def complete(words):
+    path, operand = (words[0],), False
+    for word in words[1:-1]:
+        if not word.startswith("-"):
+            if not operand and word in read(path)[0]:
+                path += (word,)
+            else:
+                operand = True
+    commands, options = read(path)
+    if words[-1].startswith("-"):
+        return options
+    if commands and not operand:
+        return commands
+    return None  # files

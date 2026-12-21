@@ -1,0 +1,5 @@
+# id: user names. This file works for any command whose argument is a user, and groups, passwd,
+# finger, userdel and chage are linked to it.
+
+def complete(words):
+    return [line.split(":")[0] for line in $(getent passwd).splitlines()]

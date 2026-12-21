@@ -1,0 +1,44 @@
+# python: modules after -m (those that interpreter can import, asked to it once, and their
+# submodules after a dot), and its options; otherwise files (a script, then its arguments).
+# python3 is linked to it.
+import os
+
+OPTIONS = ["-b", "-B", "-c", "-d", "-E", "-h", "-i", "-I", "-m", "-O", "-OO", "-P", "-q", "-s",
+           "-S", "-u", "-v", "-V", "-W", "-x", "-X", "--help", "--version"]
+# Run by the interpreter: the modules it can import, or those of a package, without importing it.
+LIST = """
+import importlib.util, pkgutil, sys
+package = sys.argv[1]
+if package:
+    spec = importlib.util.find_spec(package)
+    places = spec and spec.submodule_search_locations or []  # none: not a package
+    found = pkgutil.iter_modules(places, package + '.')
+    print(*sorted(m.name for m in found), sep='\\n')
+else:
+    print(*sys.builtin_module_names, *(m.name for m in pkgutil.iter_modules()), sep='\\n')
+"""
+MODULES = {}  # (interpreter, package) -> names
+
+def modules(python, package):
+    if (python, package) not in MODULES:
+        try:
+            MODULES[python, package] = $(@python -c @LIST @package).splitlines()
+        except ShellError:  # not a Python, or a package that fails to import
+            MODULES[python, package] = []
+    return MODULES[python, package]
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    # The arguments of the script, module or -c code: files.
+    for i, word in enumerate(words[1:-1], 1):
+        if not word.startswith("-") and words[i - 1] not in ("-m", "-c", "-W", "-X"):
+            return None
+        if word in ("-m", "-c") and i < len(words) - 2:
+            return None
+    if before == "-m":
+        return modules(words[0], typed.rpartition(".")[0])
+    if before in ("-c", "-W", "-X"):
+        return []
+    if typed.startswith("-"):
+        return OPTIONS
+    return None  # a script

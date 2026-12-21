@@ -1,14 +1,1 @@
-# gh, the GitHub CLI: asks gh itself, like docker.prsh, which explains how.
-
-def complete(words):
-    try:
-        *lines, directive = $(@(words[0]) __complete @(words[1:])).splitlines()
-    except (ShellError, ValueError):  # it failed, or printed nothing
-        return []
-    flags = int(directive.lstrip(":") or 0)
-    if flags & 1:  # an error
-        return []
-    found = [line.split("\t")[0] for line in lines]
-    if found or flags & 4:  # 4: no files
-        return found
-    return None  # files
+docker.prsh

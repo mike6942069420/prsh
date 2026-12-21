@@ -1,0 +1,8 @@
+# chsh: shells after -s (from /etc/shells), otherwise users.
+
+def complete(words):
+    if words[-2] in ("-s", "--shell"):
+        return [s for s in open("/etc/shells").read().split() if s.startswith("/")]
+    if words[-1].startswith("-"):
+        return ["-s", "--shell", "-l", "--list-shells"]
+    return [line.split(":")[0] for line in $(getent passwd).splitlines()]

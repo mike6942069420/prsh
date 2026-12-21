@@ -1,0 +1,39 @@
+# gpg: all its options (from `gpg --dump-options`, read once), and keys, by e-mail address and
+# by id, after the options that take one (-r, -u, --edit-key, --export...): secret keys where
+# only those make sense.
+import re
+
+PUBLIC = ("-r", "--recipient", "--hidden-recipient", "--encrypt-to", "--edit-key", "--export",
+          "--sign-key", "--lsign-key", "--delete-key", "--delete-keys", "--fingerprint",
+          "--list-keys", "--list-sigs", "--check-sigs", "--send-keys", "--refresh-keys",
+          "-k", "--quick-sign-key", "--quick-add-uid", "--quick-set-expire")
+SECRET = ("-u", "--local-user", "--default-key", "--export-secret-keys",
+          "--export-secret-subkeys", "--delete-secret-keys", "--delete-secret-and-public-key",
+          "--list-secret-keys", "-K", "--gen-revoke", "--generate-revocation")
+OPTIONS = []
+
+def keys(secret):
+    try:
+        out = $(gpg @("--list-secret-keys" if secret else "--list-keys") --with-colons)
+    except ShellError:
+        return []
+    found = []
+    for line in out.splitlines():
+        fields = line.split(":")
+        if fields[0] in ("pub", "sec"):
+            found.append(fields[4])  # the key's id
+        elif fields[0] == "uid":
+            found += re.findall(r"<([^>]+)>", fields[9])  # "Name (comment) <e-mail>"
+    return found
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before in PUBLIC:
+        return keys(False)
+    if before in SECRET:
+        return keys(True)
+    if typed.startswith("-"):
+        if not OPTIONS:
+            OPTIONS.extend($(gpg --dump-options).split())
+        return OPTIONS
+    return None  # files

@@ -1,0 +1,36 @@
+# adb (Android): its commands, devices after -s (from `adb devices`), the device's packages
+# after uninstall (`pm list packages`), and reboot's targets.
+
+COMMANDS = """
+    devices connect disconnect pair shell push pull sync install install-multiple uninstall
+    logcat bugreport reboot root unroot remount sideload forward reverse tcpip usb get-state
+    get-serialno wait-for-device start-server kill-server version help emu backup restore
+    disable-verity enable-verity mdns jdwp
+""".split()
+
+def lines(*args):
+    try:
+        return $(adb @args).splitlines()
+    except ShellError:
+        return []
+
+def complete(words):
+    before, typed = words[-2], words[-1]
+    if before == "-s":
+        # "List of devices attached", then "emulator-5554\tdevice"
+        return [line.split()[0] for line in lines("devices")[1:] if line.strip()]
+    device = ["-s", words[words.index("-s") + 1]] if "-s" in words[:-2] else []
+    args = [w for w in words[1:-1] if not w.startswith("-") and w not in device]
+    if typed.startswith("-") and not args:
+        return ["-a", "-d", "-e", "-s", "-t", "-H", "-P", "-L"]
+    if not args:
+        return COMMANDS
+    if args[0] == "uninstall":
+        # "package:com.example.app"
+        packages = lines(*device, "shell", "pm", "list", "packages")
+        return [line.partition(":")[2] for line in packages]
+    if args[0] == "reboot" and len(args) == 1:
+        return ["bootloader", "recovery", "sideload", "sideload-auto-reboot", "fastboot"]
+    if args[0] in ("install", "install-multiple", "push", "restore", "sideload"):
+        return None  # files
+    return []

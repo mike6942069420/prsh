@@ -762,6 +762,46 @@ fn examples_are_valid() {
     assert_eq!((o.err.as_str(), o.code), ("", 0));
 }
 
+/// examples/README.md lists the programs linked to each shared completion file, and every link.
+/// A listed program's file is the same as the shared one: a link to it here, a copy in the crate
+/// (`cargo package` follows links).
+#[test]
+fn completion_links_are_listed() {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/completions");
+    let file = |name: &str| {
+        std::fs::read(folder.join(format!("{name}.prsh")))
+            .unwrap_or_else(|e| panic!("{name}.prsh: {e}"))
+    };
+    // "- [ls](completions/ls.prsh): awk, b2sum, ..."
+    let readme = std::fs::read_to_string(folder.join("../README.md")).unwrap();
+    let mut listed = std::collections::BTreeSet::new();
+    for line in readme.lines() {
+        let Some((_, rest)) = line
+            .strip_prefix("- [")
+            .and_then(|l| l.split_once("](completions/"))
+        else {
+            continue;
+        };
+        let (shared, names) = rest.split_once(".prsh): ").unwrap();
+        for name in names.split(", ") {
+            assert!(file(name) == file(shared), "{name} isn't {shared}");
+            listed.insert(name.to_string());
+        }
+    }
+    assert!(listed.len() > 100);
+    for e in std::fs::read_dir(&folder).unwrap() {
+        let p = e.unwrap().path();
+        if let Ok(target) = std::fs::read_link(&p) {
+            let name = p.file_stem().unwrap().to_string_lossy();
+            assert!(listed.contains(&*name), "{name} isn't listed");
+            assert!(
+                !target.to_string_lossy().contains('/'),
+                "{name}: not in its folder"
+            );
+        }
+    }
+}
+
 #[test]
 fn bytes_that_are_not_utf8_survive() {
     ok(

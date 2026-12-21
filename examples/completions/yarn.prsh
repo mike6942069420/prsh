@@ -1,0 +1,26 @@
+# yarn: its commands and the scripts of the nearest package.json (yarn runs them by name too,
+# as `yarn build`), then scripts after `yarn run`.
+import json, os
+
+COMMANDS = """
+    add audit autoclean bin cache config create dedupe dlx exec explain global info init install
+    link list node npm outdated pack patch plugin publish rebuild remove run set unlink unplug up
+    upgrade upgrade-interactive version why workspace workspaces
+""".split()
+
+def scripts():
+    folder = os.getcwd()
+    while True:
+        path = os.path.join(folder, "package.json")
+        if os.path.isfile(path):
+            return list(json.load(open(path)).get("scripts", {}))
+        if folder == "/":
+            return []
+        folder = os.path.dirname(folder)
+
+def complete(words):
+    if len(words) == 2:
+        return COMMANDS + scripts()
+    if words[1] == "run" and len(words) == 3:
+        return scripts()
+    return None  # files

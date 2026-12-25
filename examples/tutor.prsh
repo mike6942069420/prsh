@@ -22,16 +22,17 @@ Task: in Python mode, put the output of uname -s in a variable named system.
 Answer: system = $(uname -s)""", lambda: system == $(uname -s)),
 
     ("Python values in commands", """\
-@name puts a variable into a command, and @(...) any expression. Each value is one
-argument, spaces and all, never split as bash would split it. The tutor has set
-name = 'my notes.txt'.
+@name puts a variable into a command, and @(...) any expression, also inside a word.
+Each value is one argument, spaces and all, never split as bash would split it. The
+tutor has set name = 'my notes.txt'.
     $(echo @name has @(len(name)) letters)
+    $(echo a copy could be @(name).bak)
 Task: create a file with that name, with touch.
 Answer: $(touch @name)""", lambda: os.path.isfile(name)),
 
     ("Lists", """\
-A list or a tuple gives one argument per item. The tutor has set
-colors = ['red', 'green', 'blue'].
+A list, or anything else a for can loop over, gives one argument per item. The tutor
+has set colors = ['red', 'green', 'blue'].
     $(echo @colors)
 Task: create one file per color, with a single touch.
 Answer: $(touch @colors)""", lambda: all(os.path.isfile(c) for c in colors)),

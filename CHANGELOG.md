@@ -3,6 +3,98 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.11.0 (2026-12-25)
+- **Breaking:** `${NAME}` inside a word is its value, without quotes too, as in
+  `$(./configure --prefix=${HOME}/x)`. It was the text `${HOME}`. `@(...)` and `$(...)` work there too,
+  where they were syntax errors.
+- **Breaking:** without a script file (the prompt, `-c`, stdin), `import` looks in the current folder
+  last, so a `random.py` there no longer replaces Python's, nor runs because prsh or Python imports
+  that module.
+- **Breaking:** globs give what bash gives. `./*` keeps its `./` (a file named `-rf` could become an
+  option), `*/` its `/`, `.*` matches the hidden files (it gave `.` and `..`), `dir/**` gives `dir/`
+  and the files too, `[[:digit:]]` works, and a file name that isn't UTF-8 no longer crashes prsh.
+  `**` doesn't go through links.
+- **Breaking:** in `$(echo hey 1> f)`, `1>` is `>`, as in bash. It wrote `hey 1`. Any other number, as
+  in `3>`, is a syntax error, except `2>`. So are `2>&1x`, which was read as `2>&1 x`, and a `>` with
+  only a comment after it, which wrote to a file named `#`.
+- **Breaking:** a script now ends as Python does: what was written to a file left open is saved, its
+  threads finish, a `$(cmd |)` still running is ended, and output that can't be written (a full disk)
+  is an error, with exit code 120.
+- **Breaking:** anything a `for` can loop over, except text, gives one argument per element, as a list
+  does: a set, a dict (its keys), a generator. `$(rm @(f for f in files))` gave `rm` the text
+  `<generator object ...>`.
+- **Breaking:** `${X} = value` converts the value as a command does: `bytes` as they are (it set the
+  text `b'...'`), and a list is an error.
+- **Breaking:** the stdin of `$(cmd &)` is empty unless redirected, as with `$(cmd |)`. In a script,
+  the command read what the script was to read, and at the prompt it was stopped if it read anything.
+- **Breaking:** a redirection on `cd`, `jobs`, `fg` or `bg` is an error. It was ignored.
+- **Breaking:** `prsh s.prsh | head` ends the script at its next output once `head` is gone, as any
+  program. One that also ran commands went on to its end, one that only printed showed a traceback.
+- Ctrl-C works while a script's output waits for a slow reader (`prsh s.prsh | less`), while a
+  redirection waits for the other end of a named pipe (`$(cat < pipe)`), and during a long `**`.
+- Ctrl-C right before a command starts stops it. It only took effect once the command had ended.
+- Ctrl-C stops `x = $(cmd)` when `cmd` has ended but left a process that holds its output.
+- Ctrl-C while prsh starts ends it quietly, and a bash loop over scripts with it. It could print
+  `Fatal Python error`, and the loop went on.
+- `prsh -x s.prsh 2>&1 | head` no longer stops the script with a panic.
+- Several threads can wait for jobs that fail (`job.wait()`). It could hang the script.
+- At the prompt, a command that another thread runs leaves the terminal to the shell, has an empty
+  stdin, and Ctrl-C ends it. It froze the prompt.
+- A block typed while a command runs works. Its first line ran alone.
+- Enter runs a command or a list over several lines whose last line is indented. It took two Enters.
+- Python's warnings about a line come once. The prompt also showed them in the middle of the line.
+- A program that leaves the terminal non-blocking no longer ends the shell at the next long output.
+- `${PWD}` is right from the start. It was the folder of what started prsh, or `None`, after a
+  program such as `env -C` or cron.
+- The interactive shell starts when its history file can't be read or written, and says so.
+- `$(stty ...)` lasts, also from `~/.prshrc`. The prompt undid it after each command.
+- A background job that failed says so at the prompt (`[1] exited with status 3`), not `done`.
+- `$([ -f x ])` and `$(jq .[] f)` work: a `[` that nothing closes is plain text.
+- `$(bc <<< 2*3)` works: a text after `<<<` is no longer a pattern. `""~` is a plain `~`, as in bash.
+- `$(true | cd /)` says that `cd` can't be used in a pipeline, not that it isn't found.
+- A comment can follow a trailing `&`.
+- Tab works on the lines after a comment or after a `\` that ends a line, after a `\` in `'...'`
+  (`$(cut -d'\' fi`), and on a program's path after a command such as `sudo` (`$(sudo ./bu`). After a
+  syntax error, such as a `;` in the command, it lists nothing.
+- Tab types a file's name right when it has a new line in it, and lists other control characters as
+  `?`. They reached the terminal, as colors.
+- A pipeline with a command that can't start (`$(sleep 60 | nosuch)`) fails at once: the others are
+  ended. It waited for them.
+- Ctrl-Z also stops the rest of the line, or the loop, that ran the command, as Ctrl-C does.
+- Ctrl-D warns when there are jobs left. A second one leaves.
+- A script without a `#!` line runs with `sh` in scripts too, as it did at the prompt.
+- A script whose `#!` program doesn't exist says so, with exit code 126, instead of "command not
+  found".
+- `setsid prsh` works, without job control. It never started, and used 100% of a CPU.
+- prsh always ends once its terminal is closed. With `setsid` or `nohup`, it could stay and use 100%
+  of a CPU.
+- Tab on a folder named `~` gives `./~/`, not `~/`, the home directory.
+- In an f-string, a quote in a format (`f"{now:%H o'clock}"`), a comment in a `{}` or a `\{` no longer
+  breaks the commands after it.
+- A value, or a line of `$(cmd |)`, too big for memory raises `MemoryError`, and a value is captured
+  even when the system can't start another thread. They ended prsh with a crash message, the
+  interactive shell too.
+- A traceback shows the lines of `-c` code, as Python's does.
+- `prsh --help | true` no longer panics.
+- In shell mode, Enter in an open quote or bracket, or after a `\`, breaks the line at the cursor. The
+  new line went after the `)`.
+- When prsh ends, what started it can read the terminal again (a script that runs prsh, then asks a
+  question). It was stopped.
+- A background command gets all of a long `<<<` text when the script ends before it. It got 64 KiB.
+- A script started through a link finds the modules next to the script itself, as in Python.
+- Scripts from Windows work, with their byte order mark and `\r\n` line ends.
+- A script in a folder whose name isn't UTF-8 finds the modules next to it, and its `__file__`.
+- `sys.excepthook` shows uncaught errors, and `pdb.pm()` finds the last one, as in Python.
+- `exit("message")` writes to `sys.stderr`, after what was written there before, as in Python.
+- `lambda g=lambda: 1: $(cmd)` gives the command's output. The command ran as a statement.
+- Tab after `kill`, `pwdx` or `reptyr` no longer fails when a process ends meanwhile.
+- A `~/.prshrc` that can't be read is reported. It was skipped.
+- The terminal knows where a command's output ends (OSC 133), and can copy it (foot's
+  `pipe-command-output`).
+- A program that is found but can't start has exit code 126, as in bash, also with too many arguments.
+- Error messages no longer end with "(os error 2)", and `$bg` with two `&`.
+- `cd` is faster the first time, and so are globs over many folders (`/nix/store/*/bin/*`).
+
 ## 0.10.0 (2026-12-21)
 - Alt-. puts the last word of the last command at the cursor, as in bash. Pressed again, it takes
   the one of the command before.

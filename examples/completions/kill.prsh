@@ -6,6 +6,6 @@ def complete(words):
         return ["-" + s.name[3:] for s in signal.Signals] + ["-l", "-s"]
     if words[-2] == "-s":
         return [s.name[3:] for s in signal.Signals]
-    me = os.getuid()
+    # Its environ is yours to read. A process that has ended has none.
     return [p for p in os.listdir("/proc")
-            if p.isdigit() and os.stat(f"/proc/{p}").st_uid == me]
+            if p.isdigit() and os.access(f"/proc/{p}/environ", os.R_OK)]

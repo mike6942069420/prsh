@@ -1,12 +1,22 @@
+/// As std's, but without a panic when the reader is gone (`prsh -x s.prsh 2>&1 | head`).
+macro_rules! eprintln {
+    ($($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($text)*);
+    }};
+}
+
 mod complete;
 mod repl;
 mod run;
 mod syntax;
 
-use pyo3::exceptions::{PyKeyboardInterrupt, PySyntaxError, PySystemExit};
+use pyo3::exceptions::{PyBrokenPipeError, PyKeyboardInterrupt, PySyntaxError, PySystemExit};
+use pyo3::ffi;
 use pyo3::prelude::*;
-use std::ffi::OsString;
+use std::ffi::{CString, OsStr, OsString};
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 const USAGE: &str = "usage: prsh [-x] [-i] [--no-completions] [FILE | -c CODE | -] [ARG...]
@@ -27,48 +37,32 @@ stdin if there is no terminal. ${0} is FILE (or -c, -) and ${1}... are the ARGs.
   -h, --help           show this help
   -V, --version        show the version";
 
-/// prsh's options, which Tab completes after `prsh`.
-const OPTIONS: [&str; 10] = [
-    "-x",
-    "-i",
-    "--no-completions",
-    "-c",
-    "--check",
-    "--translate",
-    "-h",
-    "--help",
-    "-V",
-    "--version",
-];
-
 fn main() {
     let mut args: Vec<OsString> = std::env::args_os().collect();
     // Options come first: `-x` and `-i`, apart or together (`-xi`), and `--no-completions`.
-    let short =
-        |a: &str| a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| "xi".contains(c));
-    let n = args[1..]
-        .iter()
-        .map(|a| a.to_string_lossy())
-        .take_while(|a| short(a) || a == "--no-completions")
-        .count();
-    let options: Vec<String> = args
-        .drain(1..1 + n)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    let has = |flag: char| options.iter().any(|o| short(o) && o.contains(flag));
-    let interactive = has('i');
-    run::TRACE.store(has('x'), Ordering::Relaxed);
-    let files = !options.iter().any(|o| o == "--no-completions");
-    complete::FILES.store(files, Ordering::Relaxed);
-    let arg = |i: usize| args.get(i).map(|a| a.to_string_lossy());
+    let mut interactive = false;
+    while let Some(option @ ("-x" | "-i" | "-xi" | "-ix" | "--no-completions")) =
+        args.get(1).and_then(|a| a.to_str())
+    {
+        if option == "--no-completions" {
+            complete::FILES.store(false, Ordering::Relaxed);
+        } else {
+            interactive |= option.contains('i');
+            run::TRACE.fetch_or(option.contains('x'), Ordering::Relaxed);
+        }
+        args.remove(1);
+    }
+    let first = args.get(1).map(|a| a.to_string_lossy());
     // `${0}` and the script's arguments, after the options.
     let argv = |name: &str, from: usize| {
         let rest = args.iter().skip(from).cloned();
         std::iter::once(OsString::from(name)).chain(rest).collect()
     };
-    match arg(1).as_deref() {
-        Some("-h" | "--help") => return println!("{USAGE}"),
-        Some("-V" | "--version") => return println!("prsh {}", env!("CARGO_PKG_VERSION")),
+    // Unlike `println!`, no panic when the reader is gone (`prsh --help | true`).
+    let show = |text| drop(writeln!(std::io::stdout(), "{text}"));
+    match first.as_deref() {
+        Some("-h" | "--help") => return show(USAGE),
+        Some("-V" | "--version") => return show(concat!("prsh ", env!("CARGO_PKG_VERSION"))),
         _ => {}
     }
     // Interactive only when it can also draw on the terminal: `x = $prsh` reads a script.
@@ -77,49 +71,36 @@ fn main() {
         std::process::exit(usage_error("-i needs a terminal"));
     }
     init_python();
-    let code = match arg(1).as_deref() {
+    let code = match first.as_deref() {
         None if terminal => repl::run(true),
-        None | Some("-") => match Python::attach(|py| read_stdin(py).map_err(|e| report(py, e))) {
-            Ok(src) => run_script(&src, "<stdin>", argv("-", 2), "", interactive),
-            Err(Outcome::Interrupted) => exit(None),
-            Err(Outcome::Exit(c) | Outcome::Error(c)) => c,
-        },
+        None | Some("-") => run_script(None, "<stdin>", argv("-", 2), "", interactive),
         Some("-c") => match args.get(2).and_then(|c| c.to_str()) {
-            Some(src) => run_script(src, "<string>", argv("-c", 3), "", interactive),
             None => usage_error("-c needs CODE"),
+            src => run_script(src, "<string>", argv("-c", 3), "", interactive),
         },
         Some(flag @ ("--check" | "--translate")) if args.len() > 2 => {
             check(flag == "--translate", &args[2..])
         }
         Some(flag @ ("--check" | "--translate")) => usage_error(&format!("{flag} needs FILEs")),
         Some(a) if a.starts_with('-') => usage_error(&format!("unknown option {a}")),
-        _ => {
-            let path = &args[1];
-            match std::fs::read_to_string(path) {
-                Ok(src) => {
-                    // Absolute, like Python: tracebacks still find the file after a `cd`.
-                    let abs = std::path::absolute(path).unwrap_or_else(|_| path.into());
-                    let dir = abs
-                        .parent()
-                        .map(|d| d.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    run_script(
-                        &src,
-                        &abs.to_string_lossy(),
-                        args[1..].to_vec(),
-                        &dir,
-                        interactive,
-                    )
-                }
-                Err(e) => fail(&format!("prsh: {}: {e}", path.to_string_lossy())),
+        _ => match read(args[1].as_ref()) {
+            Some(src) => {
+                // Absolute, like Python: tracebacks still find the file after a `cd`.
+                let path = std::path::absolute(&args[1]).unwrap_or_default();
+                // The modules it imports are next to the file itself, also through a link.
+                let file = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let dir = file.parent().unwrap_or(&file);
+                run_script(Some(&src), &path, args[1..].to_vec(), dir, interactive)
             }
-        }
+            None => 2,
+        },
     };
-    exit(Some(code));
+    exit(Ok(code));
 }
 
 fn usage_error(msg: &str) -> i32 {
-    fail(&format!("prsh: {msg}\n{USAGE}"))
+    eprintln!("prsh: {msg}\n{USAGE}");
+    2
 }
 
 /// The script on stdin. Python reads it, so Ctrl-C stops the reading: Rust's `read_to_string`
@@ -131,36 +112,42 @@ fn read_stdin(py: Python) -> PyResult<String> {
         .extract()
 }
 
-fn fail(msg: &str) -> i32 {
-    eprintln!("{msg}");
-    2
+/// The text of a script, unless it can't be read, which it then says.
+fn read(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .inspect_err(|e| eprintln!("prsh: {}: {}", path.display(), why(e)))
+        .ok()
 }
 
-/// Starts Python with its signal handlers (Ctrl-C raises KeyboardInterrupt) and adds prsh's
-/// names to its builtins, so they work in every module without an import. `import name` also
-/// finds `name.prsh`, after `name.py`.
+/// An error's text, without the "(os error 2)" that Rust adds to the system's.
+pub fn why(e: &impl std::fmt::Display) -> String {
+    let text = e.to_string();
+    text.split(" (os error").next().unwrap_or(&text).into()
+}
+
+/// Starts Python and adds prsh's names to its builtins, so they work in every module without an
+/// import. `import name` also finds `name.prsh`, after `name.py`.
 ///
-/// Python also ignores SIGPIPE and SIGXFSZ. Programs started by the shell would inherit an
-/// ignored SIGXFSZ, so it gets its default back; `Command` already resets SIGPIPE in children.
-/// So does SIGCHLD, which whatever started prsh may have left ignored: the kernel then drops exit
-/// statuses, and a failing command would look like a success.
+/// Python doesn't set its signal handlers itself: `set_argv` does it, so Ctrl-C ends prsh quietly
+/// until then, and programs don't inherit SIGXFSZ ignored. SIGCHLD gets its default back: whatever
+/// started prsh may have left it ignored, the kernel would then drop exit statuses, and a failing
+/// command would look like a success.
 ///
 /// Code is compiled without column positions: a translated line is longer than the line the
 /// user wrote, so tracebacks would mark the wrong part of it with `^^^`.
 fn init_python() {
-    use pyo3::ffi;
     unsafe {
         let mut config = std::mem::MaybeUninit::uninit();
         ffi::PyConfig_InitPythonConfig(config.as_mut_ptr());
         let mut config = config.assume_init();
         config.code_debug_ranges = 0;
+        config.install_signal_handlers = 0;
         let status = ffi::Py_InitializeFromConfig(&config);
         ffi::PyConfig_Clear(&mut config);
         if ffi::PyStatus_Exception(status) != 0 {
             ffi::Py_ExitStatusException(status);
         }
         ffi::PyEval_SaveThread();
-        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
         libc::signal(libc::SIGCHLD, libc::SIG_DFL);
     }
     Python::attach(|py| -> PyResult<()> {
@@ -193,16 +180,22 @@ sys.path_importer_cache.clear()
 
 /// `__prsh_compile__`: the code of a `.prsh` module, for `IMPORT_PRSH`.
 #[pyfunction]
-fn compile_module<'py>(py: Python<'py>, src: &str, path: &str) -> PyResult<Bound<'py, PyAny>> {
-    Ok(compile(py, src, path, false)?.1)
+fn compile_module<'py>(py: Python<'py>, src: &str, path: OsString) -> PyResult<Bound<'py, PyAny>> {
+    Ok(compile(py, src, &path, false)?.1)
 }
 
-/// Sets `${0}`, `${1}`... and `sys.argv`, and where imports are looked up first.
-pub fn set_argv(py: Python, argv: Vec<OsString>, path0: &str) -> PyResult<()> {
+/// Sets `${0}`, `${1}`..., `sys.argv` and `${PWD}`, and where imports are looked up: first in a
+/// script's folder, but last in the current one (`""`, without a script file), so that its files
+/// replace no module that Python or prsh imports. From then on, Ctrl-C raises `KeyboardInterrupt`.
+pub fn set_argv(py: Python, argv: Vec<OsString>, path0: &OsStr) -> PyResult<()> {
     let sys = py.import("sys")?;
     sys.setattr("argv", argv.clone())?;
-    sys.getattr("path")?.call_method1("insert", (0, path0))?;
+    let path = sys.getattr("path")?;
+    let at = if path0.is_empty() { path.len()? } else { 0 };
+    path.call_method1("insert", (at, path0))?;
     let _ = run::ARGV.set(argv);
+    run::set_folder(py, "PWD", std::env::current_dir())?;
+    py.import("_signal")?; // sets Python's signal handlers
     Ok(())
 }
 
@@ -212,15 +205,11 @@ fn check(print: bool, files: &[OsString]) -> i32 {
     Python::attach(|py| {
         let mut code = 0;
         for path in files {
-            let name = path.to_string_lossy();
-            let src = match std::fs::read_to_string(path) {
-                Ok(src) => src,
-                Err(e) => {
-                    code = fail(&format!("prsh: {name}: {e}"));
-                    continue;
-                }
+            let Some(src) = read(path.as_ref()) else {
+                code = 2;
+                continue;
             };
-            match compile(py, &src, &name, false) {
+            match compile(py, &src, path, false) {
                 Ok((python, _)) if print => {
                     if std::io::stdout().write_all(python.as_bytes()).is_err() {
                         break; // its reader stopped reading: `prsh --translate s.prsh | head`
@@ -239,8 +228,14 @@ fn check(print: bool, files: &[OsString]) -> i32 {
 
 /// Translates and runs prsh code in `__main__`. `single` is the REPL mode, where expression
 /// values are printed.
-pub fn exec(py: Python, src: &str, filename: &str, single: bool) -> PyResult<()> {
+pub fn exec(py: Python, src: &str, filename: &OsStr, single: bool) -> PyResult<()> {
     let (_, compiled) = compile(py, src, filename, single)?;
+    if filename == "<string>" {
+        // `-c`: gives its lines to tracebacks, as Python does. They read a file's themselves.
+        let lines = (&compiled, src, filename);
+        py.import("linecache")?
+            .call_method1("_register_code", lines)?;
+    }
     let globals = py.import("__main__")?.dict();
     py.import("builtins")?
         .call_method1("exec", (compiled, globals))?;
@@ -253,29 +248,43 @@ pub fn exec(py: Python, src: &str, filename: &str, single: bool) -> PyResult<()>
 pub fn compile<'py>(
     py: Python<'py>,
     src: &str,
-    filename: &str,
+    filename: &OsStr,
     single: bool,
 ) -> PyResult<(String, Bound<'py, PyAny>)> {
+    // As Python reads a file: without a byte order mark, and with `\n` for `\r\n`.
+    let src = &src.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let code = syntax::translate(src).map_err(|e| {
         let (line, col) = syntax::line_col(src, e.pos);
         let text = src.lines().nth(line - 1).unwrap_or("").to_string();
-        PySyntaxError::new_err((e.msg, (filename.to_string(), line, col, text)))
+        PySyntaxError::new_err((e.msg, (filename.to_os_string(), line, col, text)))
     })?;
-    let b = py.import("builtins")?;
     let compiled = if single {
         // The prompt shows each expression line's value, also in a paste of several lines:
         // "single" mode takes one statement, so they go in one `Interactive` block, as Python's
         // own prompt does. 0x400 is `PyCF_ONLY_AST`, `_ast` the built-in module behind `ast`.
-        b.call_method1("compile", (&code, filename, "exec", 0x400))
-            .and_then(|tree| {
-                let block = py.import("_ast")?.getattr("Interactive")?;
-                b.call_method1(
-                    "compile",
-                    (block.call1((tree.getattr("body")?,))?, filename, "single"),
-                )
-            })
+        let compile = py.import("builtins")?.getattr("compile")?;
+        let tree = compile.call1((&code, filename, "exec", 0x400));
+        tree.and_then(|tree| {
+            let block = py.import("_ast")?.getattr("Interactive")?;
+            let block = block.call1((tree.getattr("body")?,))?;
+            compile.call1((block, filename, "single"))
+        })
     } else {
-        b.call_method1("compile", (&code, filename, "exec"))
+        // Not Python's `compile()`: it makes the classes of syntax trees first, which costs each
+        // script 1 ms (with freeing them at its end). 0x800 is `PyCF_IGNORE_COOKIE`: scripts are
+        // UTF-8, and Python would take `# Video encoding: h264` for the name of another one.
+        let text = CString::new(&*code)
+            .map_err(|_| PySyntaxError::new_err("source code cannot contain null bytes"))?;
+        let name = filename.into_pyobject(py)?;
+        let mut flags = ffi::PyCompilerFlags {
+            cf_flags: 0x800,
+            cf_feature_version: 0,
+        };
+        let (text, name, start) = (text.as_ptr(), name.as_ptr(), ffi::Py_file_input);
+        unsafe {
+            let code = ffi::Py_CompileStringObject(text, name, start, &mut flags, -1);
+            Bound::from_owned_ptr_or_err(py, code)
+        }
     };
     let compiled = compiled.inspect_err(|e| show_original_line(py, e, src, &code))?;
     Ok((code, compiled))
@@ -285,16 +294,9 @@ pub fn compile<'py>(
 /// changed, show the user's line, without a column: counted in the translated line, it would mark
 /// the wrong place.
 fn show_original_line(py: Python, e: &PyErr, src: &str, code: &str) {
-    if !e.is_instance_of::<PySyntaxError>(py) {
-        return;
-    }
     let v = e.value(py);
-    let Some(line) = v
-        .getattr("lineno")
-        .ok()
-        .and_then(|l| l.extract::<usize>().ok())
-    else {
-        return;
+    let Ok(line) = v.getattr("lineno").and_then(|l| l.extract::<usize>()) else {
+        return; // not a syntax error
     };
     let original = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
     if code.lines().nth(line.saturating_sub(1)).unwrap_or("") != original {
@@ -309,7 +311,7 @@ fn show_original_line(py: Python, e: &PyErr, src: &str, code: &str) {
 pub enum Outcome {
     /// `exit()` / `sys.exit()` was called.
     Exit(i32),
-    /// An exception was printed; the value is the exit code a script would use.
+    /// An exception was printed. The value is the exit code a script would use.
     Error(i32),
     /// Ctrl-C (an uncaught `KeyboardInterrupt`): nothing is printed, as in bash.
     Interrupted,
@@ -322,67 +324,89 @@ pub fn report(py: Python, err: PyErr) -> Outcome {
     }
     let v = err.value(py);
     if err.is_instance_of::<PySystemExit>(py) {
-        let code = v.getattr("code").ok();
-        return Outcome::Exit(match code {
-            Some(c) if c.is_none() => 0,
-            Some(c) => c.extract::<i32>().unwrap_or_else(|_| {
-                eprintln!("{c}");
+        let code = v.getattr("code").ok().filter(|c| !c.is_none());
+        return Outcome::Exit(code.map_or(0, |c| {
+            c.extract().unwrap_or_else(|_| {
+                // To `sys.stderr`, as Python does.
+                unsafe { ffi::PySys_FormatStderr(c"%S\n".as_ptr(), c.as_ptr()) };
                 1
-            }),
-            None => 0,
-        });
+            })
+        }));
     }
     let code = if err.is_instance_of::<run::ShellError>(py) {
         v.getattr("code").and_then(|c| c.extract()).unwrap_or(1)
     } else {
         1
     };
-    err.display(py);
+    err.print_and_set_sys_last_vars(py); // `sys.excepthook` shows it, `pdb.pm()` finds it
     Outcome::Error(code)
 }
 
-/// With `interactive` (`-i`), the interactive shell follows, whatever happened, in the script's
-/// namespace, without `~/.prshrc`.
+/// Without `src`, the script is on stdin. With `interactive` (`-i`), the interactive shell follows,
+/// whatever happened, in the script's namespace, without `~/.prshrc`.
 fn run_script(
-    src: &str,
-    filename: &str,
+    src: Option<&str>,
+    filename: impl AsRef<OsStr>,
     argv: Vec<OsString>,
-    path0: &str,
+    path0: impl AsRef<OsStr>,
     interactive: bool,
 ) -> i32 {
+    let (filename, path0) = (filename.as_ref(), path0.as_ref());
     let code = Python::attach(|py| {
         let result = set_argv(py, argv, path0).and_then(|_| {
-            if filename != "<string>" && filename != "<stdin>" {
+            if !path0.is_empty() {
                 py.import("__main__")?.setattr("__file__", filename)?;
             }
-            exec(py, src, filename, false)
+            match src {
+                Some(src) => exec(py, src, filename, false),
+                None => exec(py, &read_stdin(py)?, filename, false),
+            }
         });
         match result {
             Ok(()) => 0,
+            Err(e) if e.is_instance_of::<PyBrokenPipeError>(py) && reader_gone(py) => {
+                exit(Err(libc::SIGPIPE)) // quietly, as other programs
+            }
             Err(e) => match report(py, e) {
                 Outcome::Exit(c) | Outcome::Error(c) => c,
                 Outcome::Interrupted if interactive => 130,
-                Outcome::Interrupted => exit(None),
+                Outcome::Interrupted => exit(Err(libc::SIGINT)),
             },
         }
     });
     if interactive { repl::run(false) } else { code }
 }
 
-/// Runs Python's exit handlers and flushes its output before leaving. `None` is Ctrl-C: prsh then
-/// dies of SIGINT like the command it stopped, so a caller such as a bash loop stops too.
-pub fn exit(code: Option<i32>) -> ! {
+/// Whether nothing reads Python's output any more: `prsh s.prsh | head`.
+fn reader_gone(py: Python) -> bool {
+    py.import("sys")
+        .and_then(|sys| sys.getattr("stdout")?.call_method0("flush"))
+        .is_err_and(|e| e.is_instance_of::<PyBrokenPipeError>(py))
+}
+
+/// Ends Python (its threads, exit handlers, open files and output), then prsh: with an exit code,
+/// or of a signal. That is SIGINT after Ctrl-C, like the command it stopped, so a caller such as a
+/// bash loop stops too.
+pub fn exit(end: Result<i32, i32>) -> ! {
     Python::attach(|py| {
-        if let Ok(atexit) = py.import("atexit") {
-            let _ = atexit.call_method0("_run_exitfuncs");
+        if reader_gone(py)
+            && let Ok(sys) = py.import("sys")
+        {
+            let _ = sys.setattr("stdout", py.None()); // nothing to report
         }
-        run::flush_python(py);
     });
-    if code.is_none() {
+    let ended = unsafe {
+        ffi::PyGILState_Ensure();
+        ffi::Py_FinalizeEx()
+    };
+    run::leave_terminal();
+    let code = end.unwrap_or_else(|signal| {
         unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::kill(libc::getpid(), libc::SIGINT);
+            libc::signal(signal, libc::SIG_DFL);
+            libc::kill(libc::getpid(), signal);
         }
-    }
-    std::process::exit(code.unwrap_or(130))
+        128 + signal
+    });
+    // 120, as Python: its output couldn't be written.
+    std::process::exit(if ended < 0 { 120 } else { code })
 }

@@ -1,7 +1,8 @@
 //! The interactive shell: prompt, history, multi-line input, completion, terminal integration.
 
-use crate::{Outcome, complete, exec, report, run, set_argv, syntax};
+use crate::{Outcome, complete, exec, read, report, run, set_argv, syntax, why};
 use pyo3::prelude::*;
+use pyo3::types::IntoPyDict;
 use reedline::{
     Color, ColumnarMenu, EditCommand, Emacs, ExternalPrinter, FileBackedHistory, KeyCode,
     KeyModifiers, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch,
@@ -9,13 +10,14 @@ use reedline::{
     Signal, default_emacs_keybindings,
 };
 use std::borrow::Cow;
+use std::ffi::CStr;
 use std::io::Write;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-/// `rc`: sets `sys.argv` and runs `~/.prshrc` first; without it (`-i`), a script just did.
+/// `rc`: sets `sys.argv` and runs `~/.prshrc` first. Without it (`-i`), a script just did.
 pub fn run(rc: bool) -> i32 {
     run::init_job_control();
     // Without a HOME, no `.prshrc` and a history in memory only: a relative path would be the
@@ -24,105 +26,32 @@ pub fn run(rc: bool) -> i32 {
         .map(PathBuf::from)
         .filter(|h| h.is_absolute());
     Python::attach(|py| {
-        run::flush_python(py); // what a script (`-i`) printed without a newline
+        let _ = run::flush_python(py); // what a script (`-i`) printed without a newline
         if !rc {
             return;
         }
-        let _ = set_argv(py, vec!["prsh".into()], "");
+        let _ = set_argv(py, vec!["prsh".into()], "".as_ref());
         let Some(rc) = home.as_ref().map(|h| h.join(".prshrc")) else {
             return;
         };
-        if let Ok(src) = std::fs::read_to_string(&rc)
-            && let Err(e) = exec(py, &src, &rc.to_string_lossy(), false)
+        if rc.exists()
+            && let Some(src) = read(&rc)
+            && let Err(e) = exec(py, &src, rc.as_ref(), false)
             && let Outcome::Exit(code) = report(py, e)
         {
-            crate::exit(Some(code));
+            crate::exit(Ok(code));
         }
     });
 
-    let history = match &home {
-        Some(home) => {
-            // Created readable only by the user, like bash's: commands can hold secrets.
-            let file = home.join(".prsh_history");
-            let _ = std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .open(&file);
-            FileBackedHistory::with_file(10_000, file)
-        }
-        None => FileBackedHistory::new(10_000),
-    };
-    let history = match history {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("prsh: {e}");
-            return 1;
-        }
-    };
-    let mut keys = default_emacs_keybindings();
-    // Tab completes afresh each time (closing the open menu first); only arrows move in the menu.
-    keys.add_binding(
-        KeyModifiers::NONE,
-        KeyCode::Tab,
-        ReedlineEvent::Multiple(vec![
-            ReedlineEvent::Esc,
-            ReedlineEvent::Menu("completion".into()),
-        ]),
-    );
-    // Enter goes to `enter`, unless it takes a completion, or a Ctrl-R match: during the search
-    // `HistoryHintComplete` takes the match, and elsewhere it does nothing, as there are no hints.
-    keys.add_binding(
-        KeyModifiers::NONE,
-        KeyCode::Enter,
-        ReedlineEvent::UntilFound(vec![
-            ReedlineEvent::MenuAccept,
-            ReedlineEvent::HistoryHintComplete,
-            ReedlineEvent::ExecuteHostCommand(String::new()),
-        ]),
-    );
-    // Ctrl-X switches shell mode and Alt-. puts in a last word, closing the menu, or leaving
-    // Ctrl-R as Esc does.
-    for (modifier, key, command) in [
-        (KeyModifiers::CONTROL, 'x', "mode"),
-        (KeyModifiers::ALT, '.', "word"),
-    ] {
-        keys.add_binding(
-            modifier,
-            KeyCode::Char(key),
-            ReedlineEvent::Multiple(vec![
-                ReedlineEvent::Esc,
-                ReedlineEvent::ExecuteHostCommand(command.into()),
-            ]),
-        );
-    }
-    // Errors of completion files are printed above the line being edited. They are sent while a
-    // key is handled, and reedline prints them right after it, so it needn't wake up to look.
-    let errors = ExternalPrinter::default();
-    let _ = complete::ERRORS.set(errors.sender());
-    let mut rl = Reedline::create()
-        .use_bracketed_paste(true)
-        .with_history(Box::new(history))
-        .with_external_printer(errors)
-        .with_poll_interval(std::time::Duration::from_secs(3600))
-        .with_completer(Box::new(complete::Shell))
-        .with_quick_completions(true)
-        .with_partial_completions(true)
-        .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-            ColumnarMenu::default()
-                .with_name("completion")
-                .with_text_style(Default::default()) // plain, or the file's color
-                .with_match_text_style(Default::default())
-                .with_marker(""), // in place of the prompt indicator (none), so the line stays put
-        )))
-        .with_edit_mode(Box::new(Emacs::new(keys)));
+    let mut rl = editor(home);
     let user = std::env::var("USER").unwrap_or_default();
     let mut host = [0u8; 256];
     unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) };
-    let host = String::from_utf8_lossy(&host[..host.iter().position(|&c| c == 0).unwrap_or(0)])
-        .into_owned();
+    let host = CStr::from_bytes_until_nul(&host).unwrap_or_default();
+    let host = host.to_string_lossy();
 
     let mut shell = true;
+    let mut warned = false; // by the last Ctrl-D, of the jobs left
     loop {
         run::reap_jobs(true);
         let dir = short_dir();
@@ -153,11 +82,12 @@ pub fn run(rc: bool) -> i32 {
                 if line.is_empty() {
                     continue;
                 }
+                warned = false;
                 let _ = rl.sync_history();
                 osc("133;C");
                 let outcome = Python::attach(|py| {
-                    let r = exec(py, &line, "<stdin>", true).map_err(|e| report(py, e));
-                    run::flush_python(py);
+                    let r = exec(py, &line, "<stdin>".as_ref(), true).map_err(|e| report(py, e));
+                    let _ = run::flush_python(py);
                     r
                 });
                 match outcome {
@@ -165,19 +95,98 @@ pub fn run(rc: bool) -> i32 {
                     Err(Outcome::Interrupted) => println!(), // after the terminal's ^C
                     _ => {}
                 }
+                osc("133;D");
+            }
+            Ok(Signal::CtrlD) if !warned && !run::job_ids().is_empty() => {
+                println!("There are jobs left ($jobs lists them). Ctrl-D again leaves.");
+                warned = true;
             }
             Ok(Signal::CtrlD) => return 0,
             Ok(_) => continue,
             Err(e) => {
-                eprintln!("prsh: {e}");
+                eprintln!("prsh: {}", why(&e));
                 return 1;
             }
         }
     }
 }
 
+/// The line editor: history, keys and completion.
+fn editor(home: Option<PathBuf>) -> Reedline {
+    let history = home.map(|h| h.join(".prsh_history")).and_then(|file| {
+        // Created readable only by the user, like bash's: commands can hold secrets.
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&file);
+        FileBackedHistory::with_file(10_000, file.clone())
+            .or_else(|e| {
+                let e = why(&e);
+                eprintln!("prsh: the history isn't saved: {}: {e}", file.display());
+                FileBackedHistory::with_file_read_only(10_000, file)
+            })
+            .ok()
+    });
+    let mut keys = default_emacs_keybindings();
+    // Tab completes afresh each time (closing the open menu first). Only arrows move in the menu.
+    keys.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Tab,
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Esc,
+            ReedlineEvent::Menu("completion".into()),
+        ]),
+    );
+    // Enter goes to `enter`, unless it takes a completion, or a Ctrl-R match: during the search
+    // `HistoryHintComplete` takes the match, and elsewhere it does nothing, as there are no hints.
+    // An Enter typed while a command runs comes as Ctrl-J.
+    let enter = ReedlineEvent::UntilFound(vec![
+        ReedlineEvent::MenuAccept,
+        ReedlineEvent::HistoryHintComplete,
+        ReedlineEvent::ExecuteHostCommand(String::new()),
+    ]);
+    keys.add_binding(KeyModifiers::CONTROL, KeyCode::Char('j'), enter.clone());
+    keys.add_binding(KeyModifiers::NONE, KeyCode::Enter, enter);
+    // Ctrl-X switches shell mode and Alt-. puts in a last word, closing the menu, or leaving
+    // Ctrl-R as Esc does.
+    for (modifier, key, command) in [
+        (KeyModifiers::CONTROL, 'x', "mode"),
+        (KeyModifiers::ALT, '.', "word"),
+    ] {
+        keys.add_binding(
+            modifier,
+            KeyCode::Char(key),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Esc,
+                ReedlineEvent::ExecuteHostCommand(command.into()),
+            ]),
+        );
+    }
+    // Errors of completion files are printed above the line being edited. They are sent while a
+    // key is handled, and reedline prints them right after it, so it needn't wake up to look.
+    let errors = ExternalPrinter::default();
+    let _ = complete::ERRORS.set(errors.sender());
+    Reedline::create()
+        .use_bracketed_paste(true)
+        .with_history(Box::new(history.unwrap_or_default())) // in memory only
+        .with_external_printer(errors)
+        .with_poll_interval(std::time::Duration::from_secs(3600))
+        .with_completer(Box::new(complete::Shell))
+        .with_quick_completions(true)
+        .with_partial_completions(true)
+        .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+            ColumnarMenu::default()
+                .with_name("completion")
+                .with_text_style(Default::default()) // plain, or the file's color
+                .with_match_text_style(Default::default())
+                .with_marker(""), // in place of the prompt indicator (none), so the line stays put
+        )))
+        .with_edit_mode(Box::new(Emacs::new(keys)))
+}
+
 /// Works on the cursor's line, trimmed (keeping its indentation in a block). To shell mode, it goes
-/// in `$()` unless it is one command already; back, one comes out of its `$()` or `$`. The cursor
+/// in `$()` unless it is one command already. Back, one comes out of its `$()` or `$`. The cursor
 /// stays on its character.
 fn switch_line(mut rl: Reedline, shell: bool) -> Reedline {
     let input = rl.current_buffer_contents();
@@ -186,10 +195,10 @@ fn switch_line(mut rl: Reedline, shell: bool) -> Reedline {
     let end = input[pos..].find('\n').map_or(input.len(), |i| pos + i);
     let line = input[start..end].trim();
     let spaces = input[start..end].len() - input[start..end].trim_start().len();
-    let indent = input
-        .get(start..start + spaces)
-        .filter(|_| start > 0)
-        .unwrap_or("");
+    let indent = match start {
+        0 => "",
+        _ => &input[start..start + spaces],
+    };
     let pos = (pos - start).saturating_sub(spaces).min(line.len());
     let (line, pos) = match syntax::command(line) {
         Some((text, start)) if !shell => {
@@ -233,7 +242,7 @@ fn last_word(rl: &mut Reedline, word: Option<Word>) -> Option<Word> {
         .enumerate()
         .skip(from);
     let Some((entry, text)) =
-        found.find_map(|(i, e)| Some((i, complete::last_word(&e.command_line)?.to_string())))
+        found.find_map(|(i, e)| Some((i, syntax::last_word(&e.command_line)?.to_string())))
     else {
         return again;
     };
@@ -255,7 +264,8 @@ fn last_word(rl: &mut Reedline, word: Option<Word>) -> Option<Word> {
 }
 
 /// Enter runs the input, wherever the cursor is, unless it is `unfinished`: then it adds a line
-/// after the cursor's, indented like it (one level more after `:`).
+/// after the cursor's, indented like it (one level more after `:`). In a command's open bracket or
+/// quote, it breaks the line at the cursor instead: shell mode has put a `)` after it.
 fn enter(mut rl: Reedline) -> Reedline {
     let input = rl.current_buffer_contents();
     if !unfinished(input) {
@@ -263,6 +273,7 @@ fn enter(mut rl: Reedline) -> Reedline {
         rl.run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(input)]);
         return rl.with_immediately_accept(true); // the next `read_line` returns the input
     }
+    let open = syntax::translate(input).is_err(); // a command, or a string
     let pos = rl.current_insertion_point();
     let start = input[..pos].rfind('\n').map_or(0, |i| i + 1);
     let line = input[start..].split('\n').next().unwrap_or("");
@@ -270,10 +281,10 @@ fn enter(mut rl: Reedline) -> Reedline {
     if line.trim_end().ends_with(':') {
         indent.push_str("    ");
     }
-    rl.run_edit_commands(&[
-        EditCommand::MoveToLineEnd { select: false },
-        EditCommand::InsertString(format!("\n{indent}")),
-    ]);
+    if !open {
+        rl.run_edit_commands(&[EditCommand::MoveToLineEnd { select: false }]);
+    }
+    rl.run_edit_commands(&[EditCommand::InsertString(format!("\n{indent}"))]);
     rl
 }
 
@@ -282,7 +293,7 @@ fn enter(mut rl: Reedline) -> Reedline {
 fn python_prompt(py: Python, name: &str) -> Option<String> {
     let value = py.import("sys").ok()?.getattr(name).ok()?;
     let text = value.str().and_then(|s| s.extract());
-    run::flush_python(py);
+    let _ = run::flush_python(py);
     text.map_err(|e| {
         if let Outcome::Interrupted = report(py, e) {
             println!(); // after the terminal's ^C
@@ -348,8 +359,8 @@ fn osc(seq: &str) {
     }
 }
 
-/// Tells the terminal where the prompt starts (OSC 133), the current directory (OSC 7, so new
-/// windows open there) and the window title.
+/// Tells the terminal where the prompt starts (OSC 133, as where a command's output starts and
+/// ends), the current directory (OSC 7, so new windows open there) and the window title.
 fn terminal_marks(host: &str, dir: &str) {
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut path = String::new();
@@ -368,31 +379,29 @@ fn terminal_marks(host: &str, dir: &str) {
 /// Whether Enter should add a line rather than run: an open bracket or quote, a line ending with
 /// `:`, or an indented line of a block (an empty line ends the block).
 fn unfinished(input: &str) -> bool {
-    let code = match syntax::translate(input) {
+    let mut code = match syntax::translate(input) {
         Ok(code) => code,
         Err(e) => return e.incomplete,
     };
     let last = input.rsplit('\n').next().unwrap_or("");
     if last.trim().is_empty() {
-        return false; // an empty line ends a block
+        return false;
     }
-    if last.starts_with([' ', '\t']) {
-        return true;
+    let block = last.starts_with([' ', '\t']);
+    if !block && !last.ends_with('\\') {
+        code.push('\n'); // a block that ends there is whole
     }
-    Python::attach(|py| {
-        let builtins = py.import("builtins")?;
-        let with_newline = format!("{code}\n"); // a compound statement needs its final newline
-        if builtins
-            .call_method1("compile", (with_newline, "<stdin>", "single"))
-            .is_ok()
-        {
-            return Ok(false);
-        }
-        // Not valid yet: codeop tells "could still become valid" (None) from a real error.
-        let r = py
-            .import("codeop")?
-            .call_method1("compile_command", (&code, "<stdin>", "single"));
-        PyResult::Ok(r.is_ok_and(|r| r.is_none()))
-    })
-    .unwrap_or(false)
+    let more = Python::attach(|py| {
+        let names = [("code", code)].into_py_dict(py)?;
+        py.run(MORE, Some(&names), None)?;
+        names.as_any().get_item("more")?.extract()
+    });
+    more.unwrap_or(block) // an error shows when it runs, and the rest of a block may mend it
 }
+
+/// Whether more lines can follow `code`. Its warnings come when it runs.
+const MORE: &CStr = c"
+import codeop, warnings
+with warnings.catch_warnings(action='ignore'):
+    more = codeop.compile_command(code, '<stdin>', 'single') is None
+";

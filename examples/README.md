@@ -80,7 +80,7 @@ Or only some of them, without `-P`, so that a link becomes a copy of its file:
 | [service](completions/service.prsh) | services (systemd's and `/etc/init.d`), then actions, for invoke-rc.d and update-rc.d too |
 | [crontab](completions/crontab.prsh) | users after `-u`, options |
 | [timedatectl](completions/timedatectl.prsh) | commands, time zones |
-| [mount](completions/mount.prsh), [umount](completions/umount.prsh) | `/etc/fstab` and disks, labels, file system types and options; what is mounted |
+| [mount](completions/mount.prsh), [umount](completions/umount.prsh) | `/etc/fstab` and disks, labels, file system types and options, and what is mounted for umount |
 | [modprobe](completions/modprobe.prsh) | kernel modules, or the loaded ones after `-r` and for rmmod |
 | [sysctl](completions/sysctl.prsh) | the kernel's settings (`net.ipv4.ip_forward`...) |
 | [getconf](completions/getconf.prsh) | the system's settings (`PAGESIZE`...) |

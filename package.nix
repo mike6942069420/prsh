@@ -1,5 +1,5 @@
 # prsh, in the form nixpkgs uses: `callPackage ./package.nix { }`. The result sees no extra Python
-# packages; `.withPackages (ps: [ ps.requests ])` gives one that does.
+# packages, and `.withPackages (ps: [ ps.requests ])` gives one that does.
 {
   lib,
   rustPlatform,
@@ -8,6 +8,7 @@
   runCommand,
   pandoc,
   installShellFiles,
+  strace,
 }:
 let
   version = (lib.importTOML ./Cargo.toml).package.version;
@@ -16,13 +17,14 @@ let
     inherit version;
     src = ./.;
     cargoLock.lockFile = ./Cargo.lock;
-    # pyo3 asks this Python how to link to it; the binary then uses its libpython.
+    # pyo3 asks this Python how to link to it. The binary then uses its libpython.
     nativeBuildInputs = [
       python3
       pandoc
       installShellFiles
     ];
     buildInputs = [ python3 ];
+    nativeCheckInputs = [ strace ];
     # `man prsh`: the README, which is the spec, without what is only for GitHub (man.lua).
     postInstall = ''
       pandoc README.md --from gfm --lua-filter man.lua --standalone --to man \

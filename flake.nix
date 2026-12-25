@@ -20,11 +20,12 @@
       # the system's nixpkgs, not this flake's.
       overlays.default = final: prev: { prsh = final.callPackage ./package.nix { }; };
 
-      # `nix develop`: cargo and the Python that pyo3 links against.
+      # `nix develop`: cargo, the Python that pyo3 links against, and strace for the tests.
       devShells.${system}.default = pkgs.mkShell {
         buildInputs = [
           pkgs.rustup
           pkgs.python3
+          pkgs.strace
         ];
         shellHook = ''
           rustup default stable  # installs it the first time

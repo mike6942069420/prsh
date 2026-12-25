@@ -6,7 +6,7 @@
 def complete(words):
     n = len(words) - 1
     try:
-        kind, *lines = $(env "NIX_GET_COMPLETIONS=@(n)" @words).splitlines()
+        kind, *lines = $(env NIX_GET_COMPLETIONS=@(n) @words).splitlines()
     except (ShellError, ValueError):  # it failed (a flake that doesn't evaluate...)
         return []
     if kind == "filenames":

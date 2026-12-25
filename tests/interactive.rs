@@ -77,6 +77,9 @@ impl Pty {
         assert!(pid >= 0);
         if pid == 0 {
             unsafe {
+                libc::close_range(3, u32::MAX, 0); // the terminals of the other tests
+                // A minute of processor time: a shell that a failed test leaves spinning ends.
+                libc::setrlimit(libc::RLIMIT_CPU, [60u64; 2].as_ptr().cast());
                 libc::chdir(dir.as_ptr());
                 libc::execve(bin.as_ptr(), argv.as_ptr(), envp.as_ptr());
                 libc::_exit(127);
@@ -95,7 +98,7 @@ impl Pty {
     /// Waits for the first prompt, and leaves shell mode.
     fn ready(&mut self) {
         self.expect("[tester@"); // the prompt: [user@host:dir]@
-        // It starts in shell mode; Ctrl-X on the bare `$()` leaves it and clears the line.
+        // It starts in shell mode. Ctrl-X on the bare `$()` leaves it and clears the line.
         self.expect(":~]@•$()");
         self.send("\x18");
         self.expect(":~]@ ");
@@ -119,7 +122,7 @@ impl Pty {
                 return;
             }
             let data = &buf[..n as usize];
-            // The line editor asks where the cursor is; answer like a terminal would.
+            // The line editor asks where the cursor is. Answer like a terminal would.
             for _ in data.windows(4).filter(|w| w == b"\x1b[6n") {
                 self.send("\x1b[1;1R");
             }
@@ -129,22 +132,28 @@ impl Pty {
         }
     }
 
+    /// Reads the output until `done`, for at most 10 s.
+    #[track_caller]
+    fn wait(&mut self, what: &str, mut done: impl FnMut(&mut Pty) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(self) {
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for {what:?}; output:\n{}",
+                &self.out[self.seen..]
+            );
+            self.read_for(Duration::from_millis(20));
+        }
+    }
+
     /// Waits until `needle` appears in output not yet matched.
     #[track_caller]
     fn expect(&mut self, needle: &str) {
-        let end = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(i) = self.out[self.seen..].find(needle) {
-                self.seen += i + needle.len();
-                return;
-            }
-            assert!(
-                Instant::now() < end,
-                "timed out waiting for {needle:?}; output:\n{}",
-                &self.out[self.seen..]
-            );
-            self.read_for(Duration::from_millis(50));
-        }
+        self.wait(needle, |p| {
+            let found = p.out[p.seen..].find(needle);
+            p.seen += found.map_or(0, |i| i + needle.len());
+            found.is_some()
+        });
     }
 
     /// Types `s` once the line editor reads, which it does with the terminal in raw mode. Typed
@@ -152,20 +161,11 @@ impl Pty {
     /// Ctrl-U, Ctrl-R or Ctrl-D would be the kernel's, and the rest would be echoed.
     #[track_caller]
     fn send(&mut self, s: &str) {
-        let end = Instant::now() + Duration::from_secs(10);
-        loop {
+        self.wait("the line editor", |p| {
             // On a pty's master, Linux gives the terminal's modes, as the shell set them.
             let mut t: libc::termios = unsafe { std::mem::zeroed() };
-            if unsafe { libc::tcgetattr(self.fd, &mut t) } == 0 && t.c_lflag & libc::ICANON == 0 {
-                break;
-            }
-            assert!(
-                Instant::now() < end,
-                "the shell isn't reading, to type {s:?}; output:\n{}",
-                &self.out[self.seen..]
-            );
-            self.read_for(Duration::from_millis(10));
-        }
+            unsafe { libc::tcgetattr(p.fd, &mut t) == 0 && t.c_lflag & libc::ICANON == 0 }
+        });
         self.send_now(s);
     }
 
@@ -188,17 +188,10 @@ impl Pty {
     /// it in the same burst of input.
     #[track_caller]
     fn host(&mut self, key: &str) {
-        let asked = self.raw.matches("\x1b[6n").count() + 2;
+        let asked = |p: &mut Pty| p.raw.matches("\x1b[6n").count();
+        let before = asked(self);
         self.send(key);
-        let end = Instant::now() + Duration::from_secs(10);
-        while self.raw.matches("\x1b[6n").count() < asked {
-            assert!(
-                Instant::now() < end,
-                "{key:?} not taken; output:\n{}",
-                &self.out[self.seen..]
-            );
-            self.read_for(Duration::from_millis(20));
-        }
+        self.wait("the key to be taken", |p| asked(p) >= before + 2);
     }
 
     fn pause(&mut self, ms: u64) {
@@ -208,20 +201,12 @@ impl Pty {
     /// Waits (at most 10 s) for the shell to exit and returns its exit code.
     #[track_caller]
     fn exit_code(mut self) -> i32 {
-        let end = Instant::now() + Duration::from_secs(10);
-        loop {
-            let mut st = 0;
-            if unsafe { libc::waitpid(self.pid, &mut st, libc::WNOHANG) } == self.pid {
-                self.pid = 0;
-                return libc::WEXITSTATUS(st);
-            }
-            assert!(
-                Instant::now() < end,
-                "shell did not exit; output:\n{}",
-                &self.out[self.seen..]
-            );
-            self.read_for(Duration::from_millis(50));
-        }
+        let mut st = 0;
+        self.wait("the shell to exit", |p| unsafe {
+            libc::waitpid(p.pid, &mut st, libc::WNOHANG) == p.pid
+        });
+        self.pid = 0;
+        libc::WEXITSTATUS(st)
     }
 }
 
@@ -305,6 +290,13 @@ fn everyday_session() {
     p.expect("ShellError: 'sh -c exit 4' exited with status 4");
     p.line("print('still' + ' here')");
     p.expect("still here");
+    // As in Python, the debugger can look at the last error.
+    p.line("import pdb; pdb.pm()");
+    p.expect("(Pdb) ");
+    p.send_now("p __import__('sys').last_exc.code * 10\r");
+    p.expect("40\n");
+    p.send_now("q\r");
+    p.expect("[tester@");
     // Ctrl-C on a half-typed line gives a fresh prompt.
     p.send("garbage");
     p.pause(200);
@@ -375,6 +367,8 @@ fn ctrl_c_and_ctrl_z() {
     p.pause(300);
     p.send_now("\x1a");
     p.expect("[2] stopped  sleep 31\n");
+    p.line("$(fg 3)");
+    p.expect("ShellError: no such job");
     p.line("$(fg 1)");
     p.pause(300);
     p.send_now("\x1a");
@@ -396,22 +390,34 @@ fn ctrl_c_and_ctrl_z() {
     p.pause(500);
     p.send("\r"); // its prompt, or the one before it, says it's done
     p.expect("[1] done  sleep 0.2 &");
+    // Also when it ended before the last command of the line.
+    p.line("$(sleep 0.1 &); $(sleep 0.3); $true");
+    p.expect("[1] done  sleep 0.1 &");
     // `$?` shows its value at the prompt. Ctrl-Z doesn't stop it: its value is waited for.
     p.line("$?(false)");
     p.expect("False\n");
-    p.line("print('ok:', $?(sleep 1))");
+    p.line("print('ok:', $?(sleep 1 | sleep 1))");
     p.pause(300);
     p.send_now("\x1a");
     p.expect("ok: True\n");
+    p.line("print('value:', $(sh -c 'sleep 0.6; echo ok'))");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("value: ok\n");
     // A job's value shows its number. It can be waited for after it is reported done.
     p.line("j = $(sh -c 'sleep 0.5; exit 5' &)");
     p.line("print('repr:', repr(j) == f'[1] {j.pid}')");
     p.expect("repr: True\n");
     p.pause(700);
     p.send("\r");
-    p.expect("[1] done  sh -c 'sleep 0.5; exit 5' &");
+    p.expect("[1] exited with status 5  sh -c 'sleep 0.5; exit 5' &");
     p.line("j.wait()");
     p.expect("ShellError: 'sh -c sleep 0.5; exit 5' exited with status 5");
+    // `kill()` also ends what its commands started.
+    p.line("j = $(sh -c 'sleep 30 & echo $! > pid; wait' &)");
+    p.pause(300);
+    p.line("j.kill(); $?(sleep 0.2); print('left:', $?(sh -c 'grep -qs sleep /proc/$(cat pid)/cmdline'))");
+    p.expect("left: False\n");
     // A prsh whose output is captured isn't interactive: it reads a script from the terminal.
     p.line(&format!("x = $({})", env!("CARGO_BIN_EXE_prsh")));
     p.send_now("print(41 + 1)\r");
@@ -426,6 +432,214 @@ fn ctrl_c_and_ctrl_z() {
     assert_eq!(p.exit_code(), 0);
 }
 
+/// A command's value also comes when no thread can start to read it (too many, or no memory left).
+#[test]
+fn a_value_without_a_thread() {
+    let mut p = Pty::start("no_thread", &[]);
+    p.line("import resource; pages = int(open('/proc/self/statm').read().split()[0])");
+    // Less than a thread's stack (2 MiB) is left.
+    p.line("resource.setrlimit(resource.RLIMIT_AS, (pages * 4096 + (3 << 19), -1))");
+    p.line("$(echo a b).split()");
+    p.expect("['a', 'b']\n");
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+/// A pipeline that isn't waited for fails at once when one of its commands can't start, even if
+/// those before it would run for long.
+#[test]
+fn a_failed_start_does_not_wait() {
+    for (name, line) in [
+        ("failed_stream", "list($(sleep 15 | nosuch |))"),
+        ("failed_background", "$(sleep 15 | nosuch &)"),
+    ] {
+        let mut p = Pty::start(name, &[]);
+        p.line(line);
+        p.expect("command not found: nosuch");
+    }
+}
+
+/// Ctrl-Z isn't a success: the rest of the line doesn't run, as after `&&` in bash.
+#[test]
+fn ctrl_z_stops_the_line() {
+    let mut p = Pty::start("ctrl_z_line", &[]);
+    p.line("$(sleep 30); print('sec' + 'ond')");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("[1] stopped  sleep 30");
+    p.line("print('ne' + 'xt')");
+    p.expect("next\n");
+    assert!(!p.out.contains("second"), "{}", p.out);
+    p.line("$fg");
+    p.pause(300);
+    p.send_now("\x03");
+    p.expect("^C\n[tester@");
+    // Code that catches it, as it may Ctrl-C, prints after the message.
+    p.send("try: $(sh -c 'sleep 0.6; echo $((6 * 7))')\r");
+    p.send("except KeyboardInterrupt: print('cau' + 'ght')\r");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("[1] stopped  sh -c 'sleep 0.6; echo $((6 * 7))'");
+    p.expect("caught\n");
+    // `bg` lets it go on, in the background.
+    p.line("$bg");
+    p.expect("[1] sh -c 'sleep 0.6; echo $((6 * 7))'\n");
+    p.expect("42\n");
+}
+
+/// Started in the background, prsh waits to be in the foreground, like any program that reads the
+/// terminal.
+#[test]
+fn started_in_the_background() {
+    let mut p = Pty::start("background", &[]);
+    // Unless redirected, a background command has no input, where the terminal would stop it.
+    p.line("$(cat &).wait(); print('no ' + 'input')");
+    p.expect("no input\n");
+    p.line(&format!("$({} < /dev/tty &)", env!("CARGO_BIN_EXE_prsh")));
+    p.pause(300);
+    p.line("print('out' + 'er')");
+    p.expect("outer\n");
+    p.line("$fg");
+    p.expect(":~]@•$()");
+    p.send("echo in' 'ner\r");
+    p.expect("in ner\n");
+}
+
+/// As it ends, prsh gives the terminal back to what started it, which may read it next: a script,
+/// without job control, can't take it.
+#[test]
+fn the_terminal_goes_back() {
+    let mut p = Pty::start("terminal_back", &[]);
+    let bin = env!("CARGO_BIN_EXE_prsh");
+    p.line(&format!(
+        "$(sh -c '{bin}; echo back; read answer; echo got $answer')"
+    ));
+    p.expect(":~]@•$()");
+    p.host("\x18");
+    p.send("exit()\r");
+    p.expect("\nback\n");
+    p.send_now("it\r");
+    p.expect("got it\n");
+}
+
+/// Leaving could lose a job (vim with unsaved text): the first Ctrl-D warns when one is left,
+/// stopped or running, and the next one leaves. A command in between starts over.
+#[test]
+fn ctrl_d_with_a_job() {
+    let mut p = Pty::start("ctrl_d_job", &[]);
+    p.line("$(sleep 30)");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("[1] stopped  sleep 30");
+    p.send("\x04");
+    p.expect("There are jobs left");
+    p.line("$(fg 1)");
+    p.pause(300);
+    p.send_now("\x03");
+    p.expect("^C\n[tester@");
+    p.line("job = $(sleep 30 &)");
+    p.send("\x04");
+    p.expect("There are jobs left");
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+/// On a terminal that isn't its controlling one (`setsid prsh`), prsh works without job control.
+#[test]
+fn no_controlling_terminal() {
+    let mut p = Pty::start("setsid", &[]);
+    p.line("import subprocess");
+    // The timeout ends a prsh that never starts, which this test couldn't reach.
+    p.line(&format!(
+        "subprocess.run(['{}'], start_new_session=True, timeout=8)",
+        env!("CARGO_BIN_EXE_prsh")
+    ));
+    p.expect(":~]@•$()");
+    p.host("\x18");
+    p.line("$(echo in ner | tr -d ' ')");
+    p.expect("inner\n");
+}
+
+/// Once its terminal is gone, prsh ends, also when no signal says so: SIGHUP ignored (`nohup`), or
+/// not sent, since it isn't the controlling terminal. One shell waits to know where the cursor is,
+/// one waits in the background, and the one that started them is at its prompt.
+#[test]
+fn the_terminal_is_gone() {
+    let bin = env!("CARGO_BIN_EXE_prsh");
+    let start = format!(
+        "\
+import os, pty, signal, subprocess
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+ours, its = pty.openpty()
+asks = subprocess.Popen('{bin}', stdin=its, stdout=its, stderr=its, start_new_session=True)
+while b'\\x1b[6n' not in os.read(ours, 999):
+    pass
+os.close(ours)
+pids = asks.pid, $({bin} &).pid
+open('pids', 'w').write('%d %d' % pids)
+print('all started')
+"
+    );
+    let mut p = Pty::start("terminal_gone", &[("start.prsh", &start)]);
+    p.line("import start");
+    p.expect("all started");
+    p.pause(500);
+    let pids = std::fs::read_to_string(p.home.join("pids")).unwrap();
+    unsafe { libc::close(p.fd) };
+    p.fd = -1;
+    let runs = |pid: &&str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        stat.is_ok_and(|s| !s.contains(") Z "))
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    while pids.split(' ').any(|pid| runs(&pid)) && Instant::now() < end {
+        p.pause(20);
+    }
+    let left: Vec<&str> = pids.split(' ').filter(runs).collect();
+    for pid in &left {
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    }
+    assert!(left.is_empty(), "still running: {left:?} of {pids}");
+    p.exit_code();
+}
+
+/// The current folder may hold hostile files: at the prompt, prsh's own imports never take a
+/// module from it, while the user's `import` still does.
+#[test]
+fn prsh_imports_nothing_from_the_current_folder() {
+    let ran = "print('RAN ' + 'HERE')\n";
+    let mut p = Pty::start(
+        "hostile",
+        &[
+            ("sub/codeop.py", ran),
+            ("sub/traceback.py", ran),
+            ("sub/keyword.py", ran),
+            ("sub/mine.py", "print('my ' + 'module')\n"),
+        ],
+    );
+    p.line("import os; os.chdir('sub')");
+    p.line("x = = 1");
+    p.expect("SyntaxError");
+    p.line("$(nosuch)");
+    p.expect("command not found: nosuch");
+    p.line("import mine");
+    p.expect("my module\n");
+    assert!(!p.out.contains("RAN HERE"), "{}", p.out);
+}
+
+/// A folder named `~` completes to something that means it, not the home directory: `rm -r `
+/// then Tab must not give `~/`.
+#[test]
+fn completing_a_folder_named_tilde() {
+    let mut p = Pty::start("tilde", &[("sub/~/file", "")]);
+    p.line("$(cd sub)");
+    p.expect(":sub]@ ");
+    p.send("$(printf '[%s]\\n' \t");
+    p.pause(300);
+    p.send(")\r");
+    p.expect("[./~/]\n");
+}
+
 #[test]
 fn completion() {
     let files = [
@@ -436,11 +650,18 @@ fn completion() {
         ("f2", "two"),
         ("pair_1", ""),
         ("pair_2", ""),
+        ("odd_1\x1b[31m", ""),
+        ("odd_2", ""),
+        ("run.sh", ""),
+        ("run.txt", ""),
+        ("run/x", ""),
     ];
     let mut p = Pty::start("completion", &files);
+    let run = p.home.join("run.sh");
+    std::fs::set_permissions(run, PermissionsExt::from_mode(0o755)).unwrap();
     std::fs::create_dir_all(p.home.join("my dir/sub")).unwrap();
     std::fs::write(p.home.join("my dir/a b.txt"), "content").unwrap();
-    // Commands, then files; one candidate completes at once, followed by a space (as in bash).
+    // Commands, then files. One candidate completes at once, followed by a space (as in bash).
     p.send("$(ech\t");
     p.expect("$(echo ");
     p.send("som\t");
@@ -452,7 +673,27 @@ fn completion() {
     p.expect("$(echo pair_");
     p.send("x)\r");
     p.expect("pair_x\n");
-    // Special characters are escaped; a directory ends with `/` and lists its entries.
+    // A name's control characters don't reach the terminal.
+    p.send("$(echo od\t");
+    p.expect("odd_1?[31m");
+    p.send("\x15\x0b");
+    // A command typed as a path: only programs and folders. prsh's own commands are found too.
+    p.send("$(./r\t");
+    p.expect("$(./run");
+    p.expect("run/"); // the last one listed
+    assert!(!p.out.contains("run.txt"), "{}", p.out);
+    p.send("\x15\x0b$(job\t");
+    p.expect("$(jobs ");
+    // Nothing in a folder that doesn't exist, in a string, in a comment or for an unknown name.
+    for typed in ["$(cat nosuch/", "'pri", "# pri", "nosuch.na", "dir().pri"] {
+        for keys in ["\x15\x0b", typed, "\t", "\x1b", "X"] {
+            p.send(keys);
+            p.pause(100);
+        }
+        p.expect(&format!("{typed}X"));
+    }
+    p.send("\x15\x0b");
+    // Special characters are escaped. A directory ends with `/` and lists its entries.
     p.send("$(cat my\t");
     p.expect("my\\ dir/");
     p.send("\t");
@@ -461,7 +702,7 @@ fn completion() {
     assert!(!p.out.contains(">|"), "{}", p.out);
     p.send("a\t)\r");
     p.expect("$(cat my\\ dir/a\\ b.txt )\ncontent");
-    // Tab completes again rather than moving in the list; arrows move, Enter takes the choice.
+    // Tab completes again rather than moving in the list. Arrows move, Enter takes the choice.
     for keys in ["$(cat f\t", "\t", "\t", "\r)\r"] {
         p.send(keys);
         p.pause(100);
@@ -492,6 +733,11 @@ fn completion() {
     p.send("X");
     p.expect("$(echo only.txt X");
     p.send("\x15");
+    // Also on a line that a `\` continues.
+    p.send("$(echo \\\r");
+    p.pause(100);
+    p.send("onl\t)\r");
+    p.expect("only.txt )\nonly.txt\n");
     // Python names and attributes, without a space: `.` or `(` usually follows.
     p.send("pri\t");
     p.pause(100);
@@ -505,6 +751,16 @@ fn completion() {
     p.expect("osp.join");
     p.send("('a', 'b')\r");
     p.expect("'a/b'");
+    p.send("osp.os.path.isab\t('/')\r");
+    p.expect("osp.os.path.isabs('/')\nTrue\n");
+    p.send("str.uppe\t('x')\r");
+    p.expect("str.upper('x')\n'X'\n");
+    // Those that start with `_`, only once it is typed.
+    p.send("import types; ns = types.SimpleNamespace(shown=5, _hidden=6)\r");
+    p.send("ns.\t\r");
+    p.expect("ns.shown\n5\n");
+    p.send("ns._h\t\r");
+    p.expect("ns._hidden\n6\n");
     p.send("import time\r");
     p.send("time.sle\t(0)\r");
     p.expect("time.sleep(0)\n");
@@ -586,8 +842,8 @@ fn last_word() {
                    print('gamma')\n\
                    $(echo delta |)\n";
     let mut p = Pty::start("lastword", &[(".prsh_history", history)]);
-    // Alt-. puts in the last command's last word; again, the one before takes its place, skipping
-    // Python lines, as written; past the oldest, it stays.
+    // Alt-. puts in the last command's last word. Again, the one before takes its place, skipping
+    // Python lines, as written. Past the oldest, it stays.
     p.send("$(echo ");
     p.host("\x1b.");
     p.expect(":~]@ $(echo delta");
@@ -635,7 +891,7 @@ fn reverse_search() {
                    print('al' + 'pha')\n\
                    print('ga' + 'mma')\n";
     let mut p = Pty::start("search", &[(".prsh_history", history)]);
-    // Enter takes the match into the line; the next Enter runs it.
+    // Enter takes the match into the line. The next Enter runs it.
     p.send("\x12al");
     p.expect("(search: al) print('al' + 'pha')");
     p.send("\r");
@@ -666,7 +922,7 @@ fn reverse_search() {
     p.expect("(search: 'fi) print('fi' + 'rst')");
     p.send("\x07\r");
     p.expect("typed");
-    // A block comes back with its lines; like a typed block, an empty line runs it.
+    // A block comes back with its lines. Like a typed block, an empty line runs it.
     p.send("\x12loop");
     p.expect("print('loop', i)");
     p.send("\r\r\r");
@@ -676,7 +932,7 @@ fn reverse_search() {
     p.expect("new\n");
     p.send("\x12ne\r\r");
     p.expect("new\n");
-    // Up and Down walk the history, a block's lines first (the cursor comes on the first); Ctrl-C
+    // Up and Down walk the history, a block's lines first (the cursor comes on the first). Ctrl-C
     // drops the line.
     p.send("\x1b[A");
     p.expect(":~]@ print('ne' + 'w')");
@@ -696,7 +952,7 @@ fn reverse_search() {
 #[test]
 fn blocks_and_paste() {
     let mut p = Pty::start("blocks", &[]);
-    // Indentation follows the block, one level more after `:`; an empty line runs it.
+    // Indentation follows the block, one level more after `:`. An empty line runs it.
     p.send("for i in range(2):\rif i:\rprint('in' + 'ner', i)\r\r");
     p.expect("inner 1");
     // Backspace removes indentation to leave a nested block.
@@ -743,7 +999,7 @@ fn interactive_after_a_script() {
     let mut p = Pty::spawn(
         "after_script",
         &[(".prshrc", "print('rc' + 'ran')\n"), ("s.prsh", script)],
-        &["-xi", "s.prsh", "arg"],
+        &["-x", "-i", "s.prsh", "arg"],
     );
     p.expect("+ echo from script\nfrom script\n");
     p.pause(200);
@@ -812,6 +1068,11 @@ def complete(words):
                 + &complete("return ['load' + 'ed']"),
         ),
         (share("loop"), complete("return prsh_complete(words)")),
+        (share("any"), complete("return prsh_complete([])")),
+        (
+            "conf/prsh/completions/moved.prsh".into(),
+            complete("return ['from-conf']"),
+        ),
         ("stuff.txt".into(), String::new()),
         ("afile".into(), String::new()),
         ("adir/x".into(), String::new()),
@@ -826,23 +1087,13 @@ def complete(words):
     let bin = home.join("bin/prshtesttool");
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     p.ready();
-    // What the completion file was last given: waits (at most 5 s) until it is `expected`.
+    // Waits until the completion file was given these words.
     let words = |p: &mut Pty, expected: &str| {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let got = std::fs::read_to_string(home.join("words.txt")).unwrap_or_default();
-            if got == expected {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < end,
-                "words: {got}, not {expected}"
-            );
-            p.pause(20);
-        }
+        let got = || std::fs::read_to_string(home.join("words.txt")).unwrap_or_default();
+        p.wait(expected, |_| got() == expected);
     };
     let clear = "\x15\x0b";
-    // The command's completion file gets the words up to the cursor, unquoted; its candidates
+    // The command's completion file gets the words up to the cursor, unquoted. Its candidates
     // (any iterable) are filtered by the word typed, escaped, and followed by a space.
     p.send("$(tool my\t");
     p.expect(":~]@ $(tool my\\ branch ");
@@ -852,7 +1103,7 @@ def complete(words):
     p.send(&format!("{clear}$(tool \"my b\t"));
     words(&mut p, "['tool', 'my b']");
     p.expect(":~]@ $(tool my\\ branch ");
-    // Sorted without duplicates: one candidate left, taken at once; no space after `=` or `:`.
+    // Sorted without duplicates: one candidate left, taken at once. No space after `=` or `:`.
     p.send(&format!("{clear}$(tool --v\t"));
     p.expect(":~]@ $(tool --verbose ");
     p.send("--l\t");
@@ -863,12 +1114,15 @@ def complete(words):
     p.expect("--verbose --level=3 srv:");
     p.send("/tmp");
     p.expect("--verbose --level=3 srv:/tmp");
+    // The list shows them as they are.
+    p.send(&format!("{clear}$(tool \t"));
+    p.expect("my branch");
     // It can run commands, which leave the terminal as it is: the keys that follow still work.
     p.send(&format!("{clear}$(tool run j\t"));
     p.expect(":~]@ $(tool run job-");
     p.send("b\t");
     p.expect(":~]@ $(tool run job-b ");
-    // Words as written, without redirections; a redirection's file is completed as a file.
+    // Words as written, without redirections. A redirection's file is completed as a file.
     p.send(&format!("{clear}$(tool > stu\t"));
     p.expect(":~]@ $(tool > stuff.txt ");
     p.send("--v\t");
@@ -914,7 +1168,7 @@ def complete(words):
     // Stopped while it loaded, the file is loaded again at the next Tab.
     p.send(&format!("{clear}$(slowload \t"));
     p.expect(":~]@ $(slowload loaded ");
-    // A file completing itself through prsh_complete ends in a RecursionError, shown once; Tab
+    // A file completing itself through prsh_complete ends in a RecursionError, shown once. Tab
     // then completes files.
     p.send(&format!("{clear}$(loop stu\t"));
     p.expect(":~]@ $(loop stuff.txt ");
@@ -925,6 +1179,18 @@ def complete(words):
     p.expect(":~]@ $(sudo tool my\\ branch ");
     p.send(&format!("{clear}$(sudo prshtestt\t"));
     p.expect(":~]@ $(sudo prshtesttool ");
+    p.send(&format!("{clear}$(any prshtestt\t"));
+    p.expect(":~]@ $(any prshtesttool ");
+    p.send(&format!("{clear}$(sudo ./bi\t"));
+    p.expect(":~]@ $(sudo ./bin/");
+    p.send(&format!("{clear}$(any $prshtestt\t"));
+    p.expect(":~]@ $(any $prshtesttool ");
+    // XDG_CONFIG_HOME takes the place of ~/.config.
+    p.send(&format!(
+        "{clear}${{XDG_CONFIG_HOME}} = ${{HOME}} + '/conf'\r"
+    ));
+    p.send("$(moved \t");
+    p.expect(":~]@ $(moved from-conf ");
     // prsh's own commands: cd takes folders, fg and bg job numbers, prsh its options.
     p.send(&format!("{clear}$(cd a\t"));
     p.expect(":~]@ $(cd adir/");
@@ -932,8 +1198,16 @@ def complete(words):
     p.expect("[1] ");
     p.send("$(fg \t");
     p.expect(":~]@ $(fg 1 ");
-    p.send(&format!("{clear}$(prsh --no\t"));
+    p.send(&format!("{clear}$(prsh --\t"));
+    p.expect("--check");
+    p.expect("--help");
+    p.expect("--no-completions");
+    p.expect("--translate");
+    p.expect("--version");
+    p.send("no\t");
     p.expect(":~]@ $(prsh --no-completions ");
+    p.send("stu\t");
+    p.expect("$(prsh --no-completions stuff.txt ");
     // prsh_complete only exists in completion files.
     p.send(&format!("{clear}prsh_complete\r"));
     p.expect("NameError: name 'prsh_complete' is not defined");
@@ -952,6 +1226,8 @@ def complete(words):
     ] {
         assert!(!out.contains(absent), "{absent} in:\n{out}");
     }
+    p.send("\x04");
+    p.expect("There are jobs left"); // the `sleep 30 &`
     p.send("\x04");
     p.exit_code();
 
@@ -1192,6 +1468,94 @@ fn no_home() {
     assert_eq!(p.exit_code(), 0);
 }
 
+/// What the terminal is told: where each prompt starts, where a command's output starts and ends
+/// (OSC 133), the current directory (OSC 7) and the title.
+#[test]
+fn terminal_marks() {
+    let mut p = Pty::start("marks", &[("a b/x", "")]);
+    p.line("$(cd 'a b')");
+    p.line("$(echo mar' 'ked)");
+    p.expect("mar ked\n");
+    p.expect(":a b]@ ");
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let output = format!(
+        "\x1b]133;C\x1b\\mar ked\r\n\x1b]133;D\x1b\\\x1b]133;A\x1b\\\x1b]7;file://{}/",
+        host.trim()
+    );
+    let folder = "/interactive/marks/a%20b\x1b\\\x1b]2;prsh a b\x1b\\";
+    for marks in [&output, folder] {
+        assert!(p.raw.contains(marks), "{marks:?} not in {:?}", p.raw);
+    }
+}
+
+/// A `.prshrc` that can't be read, or a history file that can't be read or written, doesn't keep
+/// the shell from starting: it says so, and Up still finds the old commands (when it can read them)
+/// and the session's.
+#[test]
+fn files_that_cannot_be_read() {
+    let mut p = Pty::start(
+        "bad_files",
+        &[
+            ("bad/.prsh_history", ""),
+            ("locked/.prsh_history", "'old'\n"),
+        ],
+    );
+    std::fs::write(p.home.join("bad/.prsh_history"), b"'a'\n'\xff'\n").unwrap();
+    std::fs::write(p.home.join("bad/.prshrc"), b"x = '\xff'\n").unwrap();
+    let locked = p.home.join("locked/.prsh_history");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o400)).unwrap();
+    for (home, old) in [("bad", None), ("locked", Some("'old'"))] {
+        let bin = env!("CARGO_BIN_EXE_prsh");
+        p.line(&format!("$(env HOME={}/{home} {bin})", p.home.display()));
+        if home == "bad" {
+            p.expect("/bad/.prshrc: stream did not contain valid UTF-8\n");
+        }
+        p.expect("the history isn't saved: ");
+        p.expect("@•$()");
+        if let Some(old) = old {
+            p.send("\x1b[A");
+            p.expect(old);
+            p.send("\r");
+            p.expect("@•$()");
+        }
+        p.send("echo new' 'one\r");
+        p.expect("new one");
+        p.expect("@•$()");
+        p.send("\x1b[A");
+        p.expect("$(echo new' 'one)");
+        p.send("\x03");
+        p.expect("@•$()");
+        p.host("\x18");
+        p.send("\x04");
+        p.expect("]@ "); // the child's prompt, then the outer shell's
+        p.expect("]@ ");
+    }
+    assert_eq!(std::fs::read_to_string(&locked).unwrap(), "'old'\n");
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+/// What a command changes in the terminal stays (`stty`), unless it failed: it may have left it in
+/// any state.
+#[test]
+fn terminal_settings() {
+    let rc = "$(stty -echo)\n";
+    let mut p = Pty::start("stty", &[(".prshrc", rc)]);
+    let shown = "print([w for w in $(stty -a).split() if w in ('echo', '-echo')])";
+    p.line(shown);
+    p.expect("['-echo']\n");
+    p.line("$(true)"); // another command keeps it
+    p.line("$(stty echo)");
+    p.line(shown);
+    p.expect("['echo']\n");
+    p.line("$(sh -c 'stty -echo; exit 3')");
+    p.expect("exited with status 3");
+    p.line(shown);
+    p.expect("['echo']\n");
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
 /// A change to LS_COLORS shows at the next Tab.
 #[test]
 fn ls_colors_changes() {
@@ -1214,6 +1578,26 @@ fn ls_colors_changes() {
     assert_eq!(p.exit_code(), 0);
 }
 
+/// In shell mode the cursor is before a `)`: in an open quote or bracket, or after a `\`, Enter
+/// breaks the line there, not after the `)`.
+#[test]
+fn enter_in_shell_mode() {
+    let mut p = Pty::spawn("enter", &[], &[]);
+    p.expect(":~]@•$()");
+    for (first, second, shown) in [
+        ("'a", "b'", "[a\nb]"),
+        ("\"a", "b\"", "[a\nb]"),
+        ("a \\", "b", "[a][b]"),
+        ("@(40 +", "2)", "[42]"),
+        ("$(echo a", "b)", "[a b]"),
+    ] {
+        p.send(&format!("printf '[%s]' {first}\r"));
+        p.send(&format!("{second}\r"));
+        p.expect(shown);
+        p.expect(":~]@•$()");
+    }
+}
+
 #[test]
 fn shell_mode() {
     let mut p = Pty::start("shell_mode", &[("pair_1", ""), ("pair_2", "")]);
@@ -1229,7 +1613,7 @@ fn shell_mode() {
         }
     };
     // Ctrl-X turns the space that ends the prompt into a red dot and puts the line in `$()`, the
-    // cursor staying on its character; back, the line comes out of its `$()` or `$`. Spaces around
+    // cursor staying on its character. Back, the line comes out of its `$()` or `$`. Spaces around
     // the line go.
     keys(&mut p, &[" echo hi \x01\x06\x06", "\x18", "X"]);
     p.expect(":~]@•$(eXcho hi)");
@@ -1317,8 +1701,10 @@ fn shell_mode() {
     p.expect(":~]@ print(3)\n3\n");
     p.send("print(5)\r");
     p.expect(":~]@ print(5)\n5\n");
-    // In a block, on the cursor's line, keeping its indentation. Enter then adds a line after it.
-    keys(&mut p, &["for i in 1, 2:\r", "echo @(i) ", "\x18"]);
+    // In a block, on the cursor's line, keeping its indentation, the cursor where it was. Enter
+    // then adds a line after it.
+    keys(&mut p, &["for i in 1, 2:\r", "eco @(i) \x01"]);
+    keys(&mut p, &["\x06\x06\x06\x06\x06\x06", "\x18", "h"]);
     p.expect(":~]@•for i in 1, 2:");
     keys(&mut p, &["\r", "\r"]);
     p.expect("1\n2\n");
@@ -1383,7 +1769,7 @@ fn custom_prompt() {
     p.send("\x1b");
     p.pause(100);
     p.send("\x15");
-    // In shell mode, a custom prompt's trailing space is the red dot too; without one, no dot.
+    // In shell mode, a custom prompt's trailing space is the red dot too. Without one, no dot.
     p.send("\x18");
     p.expect("»$()");
     p.send("\x15\x0bsys.ps1 = 'PY> '\r");
@@ -1427,11 +1813,13 @@ fn streams() {
         .to_string();
     assert!(state == "gone" || state == "Z", "{state}");
     // Ctrl-C while it waits for one that ignores SIGTERM and never writes again: the wait stops
-    // without a message (no "Exception ignored"), and the job, ended later, shows nowhere.
+    // without a message (no "Exception ignored"), and the job, ended later, isn't one for `fg`.
     p.line(r#"for l in $(sh -c 'trap "" TERM; echo a; sleep 1' |): break"#);
     p.pause(300);
     p.send_now("\x03");
     p.expect("^C\n[tester@");
+    p.line("print('left:', $?fg, $?(fg x), repr($jobs))");
+    p.expect("left: False False ''\n");
     p.pause(1200);
     p.line("$jobs");
     p.line("print('no' + 'thing')");
@@ -1504,4 +1892,139 @@ fn tutor() {
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
     assert!(!folder.exists());
+}
+
+/// A Python line that ends with `\` goes on with the next one.
+#[test]
+fn a_final_backslash() {
+    let mut p = Pty::start("final_backslash", &[]);
+    p.line("x = 6 * \\");
+    p.line("7; print(x)");
+    p.expect("42\n");
+}
+
+/// A command of another thread leaves the terminal to the line editor. Ctrl-C ends it, and Ctrl-Z
+/// does nothing to it, as nothing could resume it. Checked in a prsh started from prsh, where the
+/// kernel doesn't drop Ctrl-Z.
+#[test]
+fn a_command_in_a_thread() {
+    let mut p = Pty::start("thread_command", &[]);
+    p.line(&format!("$({})", env!("CARGO_BIN_EXE_prsh")));
+    p.expect(":~]@•$()");
+    p.host("\x18");
+    p.line("import threading");
+    p.send("def command(): $(sh -c 'sleep 1; echo do''ne')\r");
+    p.line("");
+    p.line("threading.Timer(0.3, command).start()");
+    p.pause(700);
+    p.line("print('mean' + 'while')");
+    p.expect("meanwhile\n");
+    p.expect("done\n");
+    // It has no input, as a stream, so it can't take what is typed.
+    p.line("threading.Thread(target=lambda: print('read', repr($cat))).start()");
+    p.expect("read ''\n");
+    p.line("from concurrent.futures import ThreadPoolExecutor as Pool");
+    p.line("def run(wait): return Pool(2).map(lambda n: $(sh -c @(f'sleep {wait}; echo o''k')), [1, 2])");
+    p.line("");
+    p.line("list(run(1))");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("['ok', 'ok']\n");
+    p.line("list(run(30))");
+    p.pause(300);
+    p.send_now("\x03");
+    p.line("print('stopp' + 'ed')");
+    p.expect("stopped\n");
+    p.line("exit()");
+    p.expect(":~]@ "); // the outer prompt
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+}
+
+/// Ctrl-C also stops the wait for a value whose command left a process behind.
+#[test]
+fn ctrl_c_with_a_process_left_behind() {
+    let mut p = Pty::start("left_behind", &[]);
+    p.line("x = $(sh -c 'sleep 4 & echo hi')");
+    p.pause(500);
+    let start = Instant::now();
+    p.send_now("\x03");
+    p.expect("[tester@");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+/// Python's warnings about what was typed come once.
+#[test]
+fn one_warning() {
+    let mut p = Pty::start("one_warning", &[]);
+    p.line("print('\\d', 'e' + 'nd')");
+    p.expect("\\d end\n");
+    assert_eq!(p.out.matches("SyntaxWarning").count(), 1, "{}", p.out);
+}
+
+/// Enter runs what is complete, also when its last line is indented but in no block.
+#[test]
+fn enter_after_an_indented_line() {
+    let mut p = Pty::start("indented_line", &[]);
+    for (input, output) in [
+        ("$(echo one \\\n    two)", "\none two\n"),
+        ("print([1,\n    2])", "\n[1, 2]\n"),
+    ] {
+        p.send(&format!("\x1b[200~{input}\x1b[201~"));
+        p.send("\r");
+        p.expect(output);
+    }
+}
+
+/// A program may leave the terminal non-blocking, as one written with asyncio does with its input.
+/// A long output is still written whole, and the shell goes on.
+#[test]
+fn a_terminal_left_non_blocking() {
+    let mut p = Pty::start("non_blocking", &[]);
+    p.line("$(python3 -c 'import os; os.set_blocking(0, False)')");
+    p.line("print('x' * 1_000_000 + 'end')");
+    p.expect("xend\n");
+    p.line("print('still ' + 'here')");
+    p.expect("still here\n");
+}
+
+/// What is typed while a command runs is taken as at the prompt. Until the prompt is back, the
+/// terminal makes each Enter a `\n`, which the line editor reads as Ctrl-J.
+#[test]
+fn a_block_typed_ahead() {
+    let mut p = Pty::start("typed_ahead", &[]);
+    p.line("$(sh -c 'echo run''ning; sleep 0.5')");
+    p.expect("running\n");
+    p.send_now("for i in [6, 7]:\rprint(i * 7)\r\r");
+    p.expect("\n42\n49\n");
+}
+
+/// Alt-. passes over commands that aren't whole, which may come from another shell or version.
+#[test]
+fn alt_dot_and_unfinished_commands() {
+    let history = "$(echo first)\n$(echo @(x)\n$(x = \\)\n";
+    let mut p = Pty::start("unfinished_commands", &[(".prsh_history", history)]);
+    p.send("print('the ' + '");
+    p.host("\x1b.");
+    p.send("')\r");
+    p.expect("the first\n");
+}
+
+/// A line of a block that is an error so far doesn't end it: a later one may mend it.
+#[test]
+fn a_block_that_is_an_error_so_far() {
+    let mut p = Pty::start("error_so_far", &[]);
+    for line in [
+        "def outer():",
+        "def inner():",
+        "nonlocal count",
+        "return count + 1",
+    ] {
+        p.line(line);
+    }
+    p.send("\x7f\x7f\x7f\x7f");
+    for line in ["count = 41", "return inner()", "", "outer()"] {
+        p.line(line);
+    }
+    p.expect("42\n");
 }

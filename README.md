@@ -58,7 +58,7 @@ and line editing are written in Rust, and Python only runs your own code.
 - **A real interactive shell:** multi-line editing, Tab completion with per-program completion
   files written in prsh, history search, job control and terminal integration.
 - **Fast:** it runs commands as fast as the fastest shells, and
-  [script logic several times faster than bash and zsh](#performance). It starts in about 12 ms,
+  [script logic several times faster than bash and zsh](#performance). It starts in about 10 ms,
   as Python does.
 
 ## Installation
@@ -169,10 +169,10 @@ Options come before the rest, apart or together: `prsh -xi script.prsh`.
 ### Exit status
 
 A script exits with the status given to `exit()`, or 0 when it ends. An uncaught `ShellError`
-exits with the failed command's status, and any other uncaught exception (a syntax error
-included) with 1. Ctrl-C ends a script as if it were killed by SIGINT, like bash, so a calling
-loop stops too. A wrong option or a missing script exits with 2, and `--check` with 1 if any
-script has an error.
+exits with the failed command's status (127 for a program that isn't found, 126 for one that can't
+start), and any other uncaught exception (a syntax error included) with 1. Ctrl-C ends a script as
+if it were killed by SIGINT, like bash, so a calling loop stops too. A wrong option or a missing
+script exits with 2, and `--check` with 1 if any script has an error.
 
 ### Linting
 
@@ -189,6 +189,13 @@ prsh --translate s.prsh | PYFLAKES_BUILTINS=__prsh_sh__,__prsh_env__,ShellError 
 `import name` also finds `name.prsh`, next to the script or anywhere on `sys.path`, so helpers that
 use `$` can be shared. A `name.py` in the same folder wins. `.prsh` modules are translated on each
 import, never cached in `__pycache__`.
+
+A script's own folder comes first on `sys.path`, as in Python. Without a script file (the prompt,
+`-c`, stdin), the current folder comes last, so a `random.py` that happens to be there never replaces
+Python's.
+
+Since Python 3.14, `multiprocessing` and `ProcessPoolExecutor` start processes that read the script
+again, as plain Python. In a `.prsh` script, call `multiprocessing.set_start_method("fork")` first.
 
 ## The language
 
@@ -224,7 +231,7 @@ try:
     $(git -C @repo push)
 except ShellError as e:                              # a failed command raises ShellError
     print(f"push failed with status {e.code}", file=sys.stderr)
-$?(rm @(archive + ".old"))                           # @(expr); $?: True or False, no ShellError
+$?(rm @(archive).old)                                # @(expr) in a word. $?: no ShellError
 print("done by", $whoami)                            # a command without arguments
 ```
 
@@ -246,9 +253,10 @@ print("done by", $whoami)                            # a command without argumen
    `yes | head`, or `prsh s.prsh | head`. Tracebacks show the lines you wrote, without Python's
    `^^^` column markers.
 3. **No word splitting.** An inserted value is always exactly one argument, even if it contains
-   spaces. The only exception is a list or tuple, which gives one argument per element:
-   `$(rm @files)`. `None` is an error. `bytes` are passed as they are. Other values are converted
-   with `str()`.
+   spaces. The only exception is what a `for` can loop over, other than text: a list, a set, a
+   generator... It gives one argument per element: `$(rm @files)`,
+   `$(rm @(f for f in files if f != "a"))`. `None` is an error. `bytes` are passed as they are.
+   Other values are converted with `str()`. `${NAME} = value` converts it the same way.
 4. **Python decides when.** Each `$...` is rewritten into a function call, and Python runs it when
    it reaches it, with the current values of `@...`: `for i in range(3): $(echo @i)`. This doesn't
    apply inside an f-string's `{}`, which stays Python's: `f"{${0}}"` and `f"{$(date)}"` are
@@ -257,26 +265,29 @@ print("done by", $whoami)                            # a command without argumen
 ### Inside `$(...)`
 
 - **Words:** separated by spaces. Newlines count as spaces, so a long command can span lines.
-- **Quotes:** `'...'` is fully literal. `"..."` is literal except for the forms with brackets,
-  `$(...)`, `${NAME}` and `@(...)`, which work anywhere in it: `"mail me@example.com"` stays text,
-  `"MONITOR=@(name)"` inserts a value. `\` escapes the next character.
-- **Special characters:** `$`, `@`, `~` and `#` are special only at the start of a word, so
-  `ssh me@host`, `nix build .#pkg` and `a$b` stay literal. A word that starts with a literal `@`
-  needs quotes: `curl -d '@data.json'`.
-- **Expansions:** `$word` and `$(...)` inside a command insert that command's output as one
-  argument. `~` is the home directory. `$?` is only for Python code.
-- **Globs:** `*`, `?`, `[abc]` and `**`. `*` doesn't match dotfiles. A pattern that matches
-  nothing is an error.
+- **Values:** `@(...)`, `${NAME}` and `$(...)` (a command's output) work anywhere in a word, quoted
+  or not, since you see where they end: `mv @f @(f).bak`, `--prefix=${HOME}/x`, `"by @(name)"`.
+  A list must be a word of its own.
+- **Special characters:** `@name`, `$word`, `~` (the home directory) and `#` (a comment) are special
+  only at the start of a word, so `ssh me@host`, `nix build .#pkg` and `a$b` stay literal. A word
+  that starts with a literal `@` needs quotes: `curl -d '@data.json'`. `$?` is only for Python code.
+- **Quotes:** `'...'` is fully literal. `"..."` is too, except for the values above and a `\` before
+  `"`, `\`, `$` or `@`. Outside quotes, `\` escapes any character.
+- **Globs:** `*`, `?`, `[abc]` and `**` (any number of folders, but not hidden ones or links to
+  folders). `dir/**` gives `dir/` itself and the files too. `*` doesn't match dotfiles, `.*` does. A
+  pattern that matches nothing is an error. A `[` that nothing closes is plain text:
+  `$?([ -f x ])`.
 - **Pipes and redirections:** `|`, `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`, and `<<< @text` (a Python
-  string as stdin). `2>&1` sends stderr wherever stdout goes, whatever the order.
+  string as stdin). `1>` is `>`. `2>&1` sends stderr wherever stdout goes, whatever the order.
 - **Background:** a trailing `&` runs the command in the background, with its output on the
-  terminal, and gives its job: `job = $(server &)`. `job.pid` is its process ID (a pipeline's
-  last command's, as bash's `$!`), and `job.running` tells whether it still runs.
-  `job.wait()` waits for it, and raises `ShellError` if it failed, as any command does.
-  `job.kill()` ends it, and at the prompt also what it started. To run several at once:
-  `jobs = [$(gzip @f &) for f in files]`, then `job.wait()` for each. A job that nothing waits
-  for still runs, even after the script ends. At the prompt, a job shows its number for `fg`:
-  `[1] 4242`. A command inside another command can't end with `&`.
+  terminal, and gives its job: `job = $(server &)`. Its stdin is empty unless you redirect it.
+  `job.pid` is its process ID (a pipeline's last command's, as bash's `$!`), and `job.running` tells
+  whether it still runs. `job.wait()` waits for it, and raises `ShellError` if it failed, as any
+  command does. `job.kill()` ends it, and at the prompt also what it started. To run several at
+  once: `jobs = [$(gzip @f &) for f in files]`, then `job.wait()` for each. A job that nothing waits
+  for still runs, even after the script ends. At the prompt, a job shows its number for `fg`,
+  `[1] 4242`, and a later prompt says how it ended. A command inside another command can't end
+  with `&`.
 - **Streams:** a trailing `|` gives the output to Python line by line, as it comes:
   `for line in $(swaymsg -t subscribe '["output"]' |):`. The command starts at once. Each line
   is a `str` without its `\n` or `\r\n` (a lone `\r` doesn't end a line), decoded as `$(...)`
@@ -296,16 +307,18 @@ print("done by", $whoami)                            # a command without argumen
 
 ### Builtins
 
-They run inside prsh, so they can't be used in a pipeline or end with `&` or `|`.
+They run inside prsh, so they can't be used in a pipeline, be redirected, or end with `&` or `|`.
 
-- **`cd`:** `cd` alone goes home, `cd -` goes to the previous directory. It updates `PWD` and
-  `OLDPWD`.
-- **`jobs`, `fg`, `bg`:** in the interactive shell, Ctrl-Z suspends the running command, `$jobs` lists
-  the jobs, `$fg` / `$(fg 2)` resumes one in the foreground, and `$bg` resumes one in the
-  background.
-- **Exit:** `exit()` or Ctrl-D. Ctrl-C stops the running command or Python code, without a
-  traceback: the prompt comes back, and a script ends as if killed by Ctrl-C, like bash. To clean
-  up first, catch `KeyboardInterrupt`.
+- **`cd`:** `cd` alone goes home, `cd -` goes to the previous directory. It updates `PWD`, which prsh
+  also sets as it starts, and `OLDPWD`.
+- **`jobs`, `fg`, `bg`:** in the interactive shell, Ctrl-Z suspends the running command, and the rest
+  of what you typed doesn't run, as after Ctrl-C. `$jobs` lists the jobs, `$fg` / `$(fg 2)`
+  resumes one in the foreground, and `$bg` resumes one in the background. There, a command that
+  another thread runs has an empty stdin, and Ctrl-Z does nothing to it.
+- **Exit:** `exit()` or Ctrl-D, after Ctrl-X when the shell is in **shell mode**, as it is at start.
+  If there are jobs left, the first Ctrl-D only says so, and a second one leaves. Ctrl-C stops the
+  running command or Python code, without a traceback: the prompt comes back, and a script ends as
+  if killed by Ctrl-C, like bash. To clean up first, catch `KeyboardInterrupt`.
 
 ## Interactive shell
 
@@ -314,10 +327,11 @@ They run inside prsh, so they can't be used in a pipeline or end with `&` or `|`
 - **Enter:** runs what you typed, wherever the cursor is, as soon as it's complete, even a
   one-line block like `for f in $ls.splitlines(): print(f)`. It adds a line instead, after the
   cursor's and indented automatically, when the input isn't finished: an open bracket or quote, a
-  line ending with `:`, or an indented line inside a block. An empty line runs the block, typed or
-  recalled from history. Pasted text is inserted as it is, and runs on Enter. As in Python's
-  prompt, each line that is an expression shows its value, in a paste too: `2 + 2` shows `4`, and
-  `$(cmd &)` its job, `[1] 4242`.
+  line ending with `:`, or an indented line inside a block. Inside a command (an open quote, a final
+  `\`), it breaks the line at the cursor. An empty line runs the block, typed or recalled from
+  history. Pasted text is inserted as it is, and runs on Enter. As in Python's prompt, each line
+  that is an expression shows its value, in a paste too: `2 + 2` shows `4`, and `$(cmd &)` its job,
+  `[1] 4242`.
 - **Shell mode:** on at start, it starts each new line as `$()` with the cursor inside, for a
   command. The space that ends the prompt is then a red dot. Ctrl-X switches it, and the cursor's
   line with it, trimmed (keeping its indentation in a block). A line that is one command (`$(` and
@@ -357,7 +371,7 @@ def complete(words):
     if len(words) == 2:
         return ["add", "checkout", "commit", "push", "status"]
     if words[1] == "checkout":
-        return $(git branch --format=%(refname:short)).splitlines()
+        return $(git branch --format='%(refname:short)').splitlines()
 ```
 
 - **Where:** in `~/.config/prsh/completions/` (`$XDG_CONFIG_HOME`), then in `prsh/completions/`
@@ -390,7 +404,8 @@ programs from their `--help`, and `docker.prsh` asks any program written with Go
   helper functions there. Without `HOME` (or with a relative one), there is none, and the history
   is kept in memory only.
 - **History:** saved to `~/.prsh_history` after each command, one entry per line (newlines inside
-  a block are written `<\n>`). The file is created readable only by you.
+  a block are written `<\n>`). The file is created readable only by you. When it can't be read or
+  written, or `~/.prshrc` can't be read, the shell says so and starts anyway.
 - **Prompt:** `[user@host:dir]@`, unless `sys.ps1` is set, as in Python. Its `str()` is taken
   before each prompt, so an object whose `__str__` computes it can show anything. Colors are
   escape sequences in the text. `sys.ps2` goes before continuation lines. If `str()` fails, its
@@ -404,9 +419,10 @@ programs from their `--help`, and `docker.prsh` asks any program written with Go
   sys.ps1 = Prompt()
   ```
 
-- **Terminal integration:** prsh reports the current directory (OSC 7) and marks each prompt
-  (OSC 133), which terminals like foot use to open new windows in the same directory and to jump
-  between prompts.
+- **Terminal integration:** prsh reports the current directory (OSC 7) and marks where each prompt
+  starts, and where a command's output starts and ends (OSC 133). Terminals like foot use that to
+  open new windows in the same directory, to jump between prompts and to copy the last command's
+  output.
 
 ## Files
 
@@ -465,17 +481,17 @@ at Python's speed: several times faster than bash and zsh.
 
 | Shell | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| **prsh 0.9** | **8.9 ms** | **238 ms** | **18 ms** | **24 ms** | **14 MiB** |
-| dash 0.5.13 | 0.3 ms | 224 ms | 87 ms | 87 ms | 2.7 MiB |
-| bash 5.3 | 1.1 ms | 298 ms | 141 ms | 474 ms | 4.1 MiB |
-| zsh 5.9 | 1.3 ms | 326 ms | 54 ms | 359 ms | 4.2 MiB |
-| fish 4.9 | 1.0 ms | 235 ms | 1,266 ms | 2,548 ms | 8.4 MiB |
-| nushell 0.117 | 6.8 ms | 415 ms | 78 ms | 49 ms | 32 MiB |
-| xonsh 0.25 | 126 ms | 13,415 ms | 134 ms | 173 ms | 46 MiB |
-| PowerShell 7.7 | 60 ms | 453 ms | 203 ms | 870 ms | 87 MiB |
-| Python 3.14 (reference) | 8.8 ms | 252 ms | 18 ms | 30 ms | 12 MiB |
+| **prsh 0.11** | **9.6 ms** | **304 ms** | **20 ms** | **24 ms** | **13 MiB** |
+| dash 0.5.13 | 0.4 ms | 289 ms | 82 ms | 85 ms | 2.6 MiB |
+| bash 5.3 | 1.2 ms | 365 ms | 137 ms | 470 ms | 4.1 MiB |
+| zsh 5.9 | 1.6 ms | 397 ms | 55 ms | 365 ms | 4.4 MiB |
+| fish 4.9 | 1.0 ms | 302 ms | 1,254 ms | 2,532 ms | 8.1 MiB |
+| nushell 0.117 | 6.7 ms | 431 ms | 76 ms | 50 ms | 32 MiB |
+| xonsh 0.25 | 113 ms | 7,006 ms | 121 ms | 155 ms | 45 MiB |
+| PowerShell 7.7 | 60 ms | 503 ms | 202 ms | 869 ms | 88 MiB |
+| Python 3.14 (reference) | 9.0 ms | 316 ms | 20 ms | 30 ms | 12 MiB |
 
-- **Startup:** running an empty command.
+- **Startup:** running an empty command, from launch to exit.
 - **1,000 commands:** running the `true` program 1,000 times.
 - **Loop:** 100,000 rounds of integer arithmetic.
 - **Output:** adding up the 200,000 lines that `seq 200000` prints, in the shell's own language.
@@ -483,7 +499,7 @@ at Python's speed: several times faster than bash and zsh.
 
 Each time is a whole run, startup included, and the mean of 5 to 40 runs with
 [hyperfine](https://github.com/sharkdp/hyperfine) 2.0. They were measured on an AMD Ryzen AI 9 HX
-370 laptop on AC power, under NixOS, with nixpkgs' version of each shell, on 2026-12-21. Each run
+370 laptop on AC power, under NixOS, with nixpkgs' version of each shell, on 2026-12-25. Each run
 was pinned to the processor's 8 fast threads. Its other 16 are slower Zen 5c cores, which made the
 times vary from run to run. Python isn't a shell: it is the same work in plain `python3`, with
 `subprocess` for the commands.
@@ -491,29 +507,32 @@ times vary from run to run. Python isn't a shell: it is the same work in plain `
 Startup is where prsh loses: about 8 ms more than bash, which is Python starting. You won't
 notice it at a prompt, but a prsh script that another program runs thousands of times will.
 
-Every release since 0.1 measures the same, within noise: nearly all of the time is Python's and
-the kernel's.
+Nearly all of the time is Python's and the kernel's, so every release measures about the same. Since
+0.11, a script takes about 1 ms more, all of it at its end: it ends as Python does, which saves the
+files left open and waits for the threads.
 
 <details>
 <summary>Every version</summary>
 
-Each built from its tag with `nix build`, with the same Python 3.14, and measured on 2026-12-21 as
+Each built from its tag with `nix build`, with the same Python 3.14, and measured on 2026-12-25 as
 above.
 
 | Version | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| 0.9.0 | 8.7 ms | 238 ms | 18.2 ms | 22.6 ms | 13.4 MiB |
-| 0.8.0 | 9.2 ms | 240 ms | 18.0 ms | 22.7 ms | 13.6 MiB |
-| 0.7.1 | 9.0 ms | 237 ms | 18.1 ms | 22.3 ms | 13.5 MiB |
-| 0.7.0 | 8.8 ms | 237 ms | 18.1 ms | 23.1 ms | 13.3 MiB |
-| 0.6.0 | 8.9 ms | 237 ms | 17.9 ms | 22.7 ms | 13.3 MiB |
-| 0.5.0 | 9.0 ms | 237 ms | 18.0 ms | 22.8 ms | 13.5 MiB |
-| 0.4.1 | 9.1 ms | 238 ms | 18.1 ms | 22.4 ms | 13.5 MiB |
-| 0.4.0 | 9.1 ms | 238 ms | 18.0 ms | 23.0 ms | 13.3 MiB |
-| 0.3.0 | 8.9 ms | 237 ms | 18.2 ms | 23.0 ms | 13.5 MiB |
-| 0.2.1 | 9.1 ms | 238 ms | 18.1 ms | 23.0 ms | 13.5 MiB |
-| 0.2.0 | 8.9 ms | 237 ms | 18.3 ms | 23.1 ms | 13.5 MiB |
-| 0.1.0 | 9.1 ms | 237 ms | 18.0 ms | 23.4 ms | 13.5 MiB |
+| 0.11.0 | 10.2 ms | 305 ms | 20.3 ms | 24.8 ms | 13.3 MiB |
+| 0.10.0 | 9.1 ms | 304 ms | 19.2 ms | 23.4 ms | 13.5 MiB |
+| 0.9.0 | 9.3 ms | 304 ms | 19.7 ms | 23.5 ms | 13.3 MiB |
+| 0.8.0 | 9.2 ms | 305 ms | 19.1 ms | 23.4 ms | 13.4 MiB |
+| 0.7.1 | 9.0 ms | 303 ms | 19.3 ms | 23.5 ms | 13.4 MiB |
+| 0.7.0 | 9.4 ms | 303 ms | 19.6 ms | 23.5 ms | 13.5 MiB |
+| 0.6.0 | 9.1 ms | 306 ms | 19.4 ms | 23.5 ms | 13.3 MiB |
+| 0.5.0 | 9.0 ms | 303 ms | 19.6 ms | 23.4 ms | 13.3 MiB |
+| 0.4.1 | 9.1 ms | 304 ms | 19.5 ms | 23.2 ms | 13.3 MiB |
+| 0.4.0 | 9.3 ms | 304 ms | 19.1 ms | 23.2 ms | 13.4 MiB |
+| 0.3.0 | 9.2 ms | 304 ms | 19.2 ms | 23.7 ms | 13.3 MiB |
+| 0.2.1 | 9.1 ms | 303 ms | 19.0 ms | 23.4 ms | 13.2 MiB |
+| 0.2.0 | 9.2 ms | 304 ms | 19.3 ms | 23.2 ms | 13.4 MiB |
+| 0.1.0 | 9.1 ms | 305 ms | 19.5 ms | 23.5 ms | 13.4 MiB |
 
 </details>
 
@@ -523,7 +542,9 @@ above.
 Each task is a script, run with the shell's configuration off: `zsh -f`, `fish --no-config`,
 `nu -n`, `xonsh --no-rc` and `pwsh -NoProfile -NonInteractive -File`. Startup runs `-c ''`
 (PowerShell: `-Command exit`). `true` is called by its full path, since most shells also have it
-as a builtin. `taskset` keeps every run on the fast threads, which `lscpu -e=CPU,MAXMHZ` lists.
+as a builtin. `taskset` keeps every run on the fast threads, which `lscpu -e=CPU,MAXMHZ` lists. Run
+it outside `nix develop` and `nix shell`: they turn off address randomization, and commands then start
+about 20% faster than they do for you.
 
 ```bash
 taskset -c 0-3,12-15 hyperfine -N --warmup 2 --runs 15 'prsh loop.prsh' 'bash loop.bash' 'zsh -f loop.zsh' # ...
@@ -598,7 +619,7 @@ print (^seq 200000 | lines | into int | math sum)
 
 ## Project status
 
-Version 0.10. See the [changelog](CHANGELOG.md) for what changed.
+Version 0.11. See the [changelog](CHANGELOG.md) for what changed.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   jobs, failures as exceptions or as `True` / `False`.
@@ -621,8 +642,8 @@ With Nix (flakes enabled), one command builds prsh and runs all its tests in the
 nix build                 # prsh is then ./result/bin/prsh
 ```
 
-With Cargo, you need Rust and Python as for [installing with Cargo](#cargo), and `nix develop`
-gives a shell with both. Use this to work on prsh:
+With Cargo, you need Rust and Python as for [installing with Cargo](#cargo), and strace for the
+tests. `nix develop` gives a shell with all three. Use this to work on prsh:
 
 ```bash
 cargo build --release     # prsh is then ./target/release/prsh
@@ -631,5 +652,5 @@ cargo test                # unit tests, scripts and real terminal sessions
 
 ## License
 
-GPL-3.0. The crates used (pyo3, reedline, lscolors, glob, libc and their dependencies) are
-compatible with it.
+GPL-3.0. The crates used (pyo3, reedline, lscolors, libc and their dependencies) are compatible
+with it.

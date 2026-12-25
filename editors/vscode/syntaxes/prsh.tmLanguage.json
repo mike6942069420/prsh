@@ -27,7 +27,7 @@
     },
     "py-word": {
       "$comment": "`$word` (or `$?word`) in Python: ends at a space or one of ()[]{},:;'\"#|&<>, or before a method call.",
-      "match": "(\\$\\??)((?:[^\\s|&;<>()\\[\\]{},:'\"#.]|\\.(?![A-Za-z_\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}]*\\())+)",
+      "match": "(\\$\\??)((?:[^\\s|&;<>()\\[\\]{},:'\"#.]|\\.(?![\\w\\x{80}-\\x{10FFFF}]*\\())+)",
       "captures": {
         "1": { "name": "punctuation.section.embedded.begin.prsh" },
         "2": { "name": "entity.name.function.prsh" }
@@ -36,16 +36,17 @@
     "shell": {
       "patterns": [
         {
-          "$comment": "$, @, ~ and # are special only at the start of a word.",
-          "match": "(?<=[^\\s|&;<>(])[$@~#]"
+          "$comment": "Inside a word, only $(...), ${NAME} and @(...) are special.",
+          "match": "(?<=[^\\s|&;<>(])(?:[~#]|\\$(?![({])|@(?!\\())"
         },
         { "name": "comment.line.number-sign.prsh", "match": "#.*$" },
-        { "name": "invalid.illegal.prsh", "match": "\\|\\||&&|;|<<(?!<)|(?<!2)>&|\\(|(?<![^\\s|&;<>(])\\$\\?" },
-        { "name": "keyword.operator.redirect.prsh", "match": "(?<![^\\s|&;<>(])2>(?:&1|>)?|<<<|>>|<|>" },
+        { "name": "keyword.operator.redirect.prsh", "match": "(?<![^\\s|&;<>(])2>&1(?![^\\s|&;<>()])" },
+        { "name": "invalid.illegal.prsh", "match": "\\|\\||&&|;|<<(?!<)|\\d*>&|\\(|(?<![^\\s|&;<>(])\\$\\?" },
+        { "name": "keyword.operator.redirect.prsh", "match": "(?<![^\\s|&;<>(])[12]>>?|<<<|>>|<|>" },
         { "name": "keyword.operator.pipe.prsh", "match": "\\|" },
         { "name": "keyword.operator.background.prsh", "match": "&" },
         {
-          "match": "(?:(?<=\\$\\()|(?<=\\$\\?\\()|(?<=\\|))\\s*([^\\s|&;<>()'\"\\\\$@#~][^\\s|&;<>()'\"\\\\]*)",
+          "match": "(?:(?<=\\$\\()|(?<=\\$\\?\\()|(?<=\\|))\\s*([^\\s|&;<>()'\"\\\\$@#~](?:[^\\s|&;<>()'\"\\\\$@]|\\$(?![({])|@(?!\\())*)",
           "captures": { "1": { "name": "entity.name.function.prsh" } }
         },
         { "include": "#env" },

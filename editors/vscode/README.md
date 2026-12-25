@@ -18,15 +18,20 @@ ${EDITOR} = "vim"
 - **Python**, with VS Code's own Python grammar.
 - **Commands:** `$(...)` and `$word` (and `$?(...)`, `$?word`), the command names, pipes, redirections, `&`, globs, `~` and
   quotes.
-- **Python values in commands:** `@name` and `@(expr)`, but only `@(expr)` inside double quotes.
+- **Python values in commands:** `@name` and `@(expr)`.
 - **Environment variables:** `${NAME}`.
-- **Errors:** `;`, `&&` and `||` inside a command, which prsh doesn't support.
+- **Inside a word or double quotes:** only the forms with brackets, `@(expr)`, `${NAME}` and
+  `$(...)`.
+- **Errors:** `;`, `&&`, `||` and `>&` (except in `2>&1`) inside a command, which prsh doesn't
+  support.
 
 ## Not included
 Error checking and completion: the Python extension doesn't analyse `.prsh` files. Run
 `prsh --check` for syntax errors.
 
 ## Changelog
+- **0.1.10** (2026-12-25): `1>`, and `@(...)`, `${NAME}` and `$(...)` inside a word, as prsh 0.11
+  reads them. `>&` marked as an error, except in `2>&1`.
 - **0.1.9** (2026-12-21): `$?(...)` and `$?word`, as prsh 0.8 reads them, and `$?` inside a command
   marked as an error.
 - **0.1.8** (2026-12-20): a shorter description, and an opening that says what prsh is.

@@ -8,18 +8,19 @@ $(echo hello from ${USER})
 kernel = $(uname -r)
 print("kernel:", kernel)
 
-# A command without arguments needs no brackets; a method call can follow it.
+# A command without arguments needs no brackets. A method call can follow it.
 print("in", $pwd, "with", len($ls.splitlines()), "entries")
 
 # Python values go in with @, each as exactly one argument, spaces and all...
 name = "a file with spaces.txt"
 $(echo @name)
-# ...except lists and tuples: one argument per element.
+# ...except a list, or anything else a `for` loops over: one argument per element.
 words = ["one", "two", "three"]
 $(printf "%s\n" @words)
-# Any expression, with @(...); inside "...", @(...) works but a bare @ is text.
+# Any expression, with @(...). It works anywhere in a word, quoted or not, as $(...) and ${NAME} do.
+# A bare @ there is text.
 $(echo @(len(words) * 2) words)
-$(echo "@(len(words)) words, mail me@example.com")
+$(echo @(name).bak "for @(words[0])" --to=${HOME}/backups me@example.com)
 
 # Commands inside commands: their output is one argument.
 $(echo today is $(date +%A))

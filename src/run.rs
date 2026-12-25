@@ -5,7 +5,7 @@ use crate::syntax::{
 };
 use crate::why;
 use pyo3::exceptions::{
-    PyAttributeError, PyKeyboardInterrupt, PySyntaxError, PyTypeError, PyValueError,
+    PyAttributeError, PyKeyboardInterrupt, PySyntaxError, PySystemExit, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyString, PyTuple};
@@ -16,7 +16,7 @@ use std::io::{self, BufRead, BufReader, PipeReader, Seek, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -75,12 +75,24 @@ impl Job {
     /// have.
     fn poll(&mut self) -> bool {
         for c in &mut self.children {
-            let mut st = 0;
+            let mut st = 127 << 8; // unless something else took it, such as `os.wait()`
             if c.status.is_none() && unsafe { libc::waitpid(c.pid, &mut st, libc::WNOHANG) } != 0 {
                 c.status = Some(st);
             }
         }
         self.children.iter().all(|c| c.status.is_some())
+    }
+
+    /// Whether one of its processes is stopped: by Ctrl-Z, or by reading the terminal in the
+    /// background.
+    fn stopped(&self) -> bool {
+        let flags = libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT;
+        self.children.iter().any(|c| {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            c.status.is_none()
+                && unsafe { libc::waitid(libc::P_PID, c.pid as u32, &mut info, flags) } == 0
+                && info.si_code == libc::CLD_STOPPED
+        })
     }
 
     /// Its first command that failed: which one, how, and the exit code for that. One that died of
@@ -294,7 +306,7 @@ impl Drop for Lines {
     }
 }
 
-pub const BUILTINS: [&str; 4] = ["cd", "jobs", "fg", "bg"];
+pub const BUILTINS: [&str; 5] = ["cd", "exit", "jobs", "fg", "bg"];
 
 /// Writes out what Python's `sys.stdout` and `sys.stderr` hold in their buffers, unless they are
 /// closed or `None`. Fails when nothing reads it any more, or on Ctrl-C when its reader is slow.
@@ -312,11 +324,12 @@ pub fn flush_python(py: Python) -> PyResult<()> {
 }
 
 /// The terminal, when a command gets job control: in the interactive shell, but not those of a
-/// completion file, while Tab runs it, nor those of other threads: the line editor may be reading.
+/// completion file, while Tab runs it, nor those of other threads or of a forked process
+/// (`multiprocessing`): the line editor may be reading.
 fn job_control() -> Option<&'static Term> {
-    let main = || unsafe { libc::gettid() == libc::getpid() };
+    let main = |t: &&Term| unsafe { libc::gettid() } == t.pgid;
     TERM.get()
-        .filter(|_| !COMPLETING.load(Ordering::Relaxed) && main())
+        .filter(|t| main(t) && !COMPLETING.load(Ordering::Relaxed))
 }
 
 /// The job numbers, which Tab completes after `fg` and `bg`.
@@ -329,10 +342,15 @@ pub fn job_ids() -> Vec<String> {
         .collect()
 }
 
+/// Text for the terminal: a file's name in it may hold control characters, not to be obeyed.
+fn shown(text: &str) -> String {
+    text.replace(|c: char| c.is_control() && !"\n\t".contains(c), "?")
+}
+
 /// Made at once: `new_err` would let go of Python to finish it later, and another thread could then
 /// wait, with Python, for a job that is locked here.
 fn shell_error(py: Python, msg: String, code: i32, cmd: &[OsString]) -> PyErr {
-    let err = py.get_type::<ShellError>().call1((msg,));
+    let err = py.get_type::<ShellError>().call1((shown(&msg),));
     let err = err.map_or_else(|e| e, PyErr::from_value);
     let v = err.value(py);
     let _ = v.setattr("code", code);
@@ -348,12 +366,15 @@ fn simple_error(py: Python, msg: String) -> PyErr {
 /// Takes the terminal for job control. Called once by the interactive shell.
 pub fn init_job_control() {
     unsafe {
-        // Wait until we are in the foreground.
+        // Wait until we are in the foreground. Nothing stops us if nothing could resume us (what
+        // started us has ended): give up then.
+        let mut tries = 0..16;
         let before = loop {
             let pg = libc::getpgrp();
             match libc::tcgetpgrp(STDIN) {
                 -1 => return, // not our controlling terminal (`setsid prsh`), or it's gone
                 front if front == pg => break pg,
+                _ if tries.next().is_none() => return,
                 _ => libc::kill(-pg, libc::SIGTTIN),
             };
         };
@@ -377,7 +398,7 @@ pub fn init_job_control() {
 
 /// Gives the terminal back, as prsh ends: what started it may read it next.
 pub fn leave_terminal() {
-    if let Some(t) = TERM.get() {
+    if let Some(t) = job_control() {
         unsafe { libc::tcsetpgrp(STDIN, t.before) };
     }
 }
@@ -667,39 +688,20 @@ struct Proc {
     redirs: Vec<(RedirKind, OsString)>,
 }
 
-fn display(args: &[OsString]) -> String {
-    let mut s = String::new();
-    for a in args {
-        if !s.is_empty() {
-            s.push(' ');
-        }
-        s.push_str(&a.to_string_lossy());
-        if s.len() > 120 {
-            s.truncate(s.floor_char_boundary(117));
-            s.push_str("...");
-            break;
-        }
-    }
-    s
-}
-
 /// A pipeline as `-x` shows it: expanded, and quoted so it reads (and pastes) as one `$(...)`.
 fn trace(procs: &[Proc], mode: u8) -> String {
     let cmds: Vec<String> = procs
         .iter()
         .map(|p| {
-            let mut words: Vec<String> = p.args.iter().map(|a| quote(a)).collect();
+            let mut text = quote(&p.args);
             for (kind, target) in &p.redirs {
-                let op = REDIRECTIONS
-                    .iter()
-                    .find(|(_, k)| k == kind)
-                    .map_or("", |r| r.0);
-                words.push(match kind {
-                    RedirKind::ErrToOut => op.to_string(),
-                    _ => format!("{op} {}", quote(target)),
-                });
+                let op = REDIRECTIONS.iter().find(|(_, k)| k == kind);
+                text = format!("{text} {}", op.map_or("", |r| r.0));
+                if *kind != RedirKind::ErrToOut {
+                    text = format!("{text} {}", quote(std::slice::from_ref(target)));
+                }
             }
-            words.join(" ")
+            text
         })
         .collect();
     let end = match mode {
@@ -710,17 +712,15 @@ fn trace(procs: &[Proc], mode: u8) -> String {
     format!("{}{end}", cmds.join(" | "))
 }
 
-/// An argument as it would be written: as it is, or in `'...'` if it has anything but letters,
+/// Arguments as they would be written: each as it is, or in `'...'` if it has anything but letters,
 /// digits and `-_./=:,+%`.
-fn quote(arg: &OsStr) -> String {
-    let s = arg.to_string_lossy();
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+%".contains(c))
-    {
-        return s.into_owned();
-    }
-    format!("'{}'", s.replace('\'', r"'\''"))
+fn quote(args: &[OsString]) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:,+%".contains(c);
+    let words = args.iter().map(|arg| match arg.to_string_lossy() {
+        s if !s.is_empty() && s.chars().all(plain) => s.into_owned(),
+        s => format!("'{}'", s.replace('\'', r"'\''")),
+    });
+    words.collect::<Vec<_>>().join(" ")
 }
 
 /// `__prsh_sh__(mode, text, *slots)`: what every `$word` and `$(...)` becomes.
@@ -753,7 +753,7 @@ pub fn sh(py: Python, mode: u8, text: &str, slots: &Bound<PyTuple>) -> PyResult<
 
     flush_python(py)?; // keep Python's own output in order with the commands' output
     if TRACE.load(Ordering::Relaxed) && !COMPLETING.load(Ordering::Relaxed) {
-        eprintln!("+ {}", trace(&procs, mode));
+        eprintln!("+ {}", shown(&trace(&procs, mode)));
     }
 
     let builtin_in = |p: &Proc| BUILTINS.into_iter().find(|name| p.args[0] == **name);
@@ -866,7 +866,7 @@ fn start(
         _ => Err(e),
     });
     let child = child.map_err(|e| match e.kind() {
-        NotFound if name.contains('/') && Path::new(&p.args[0]).exists() => {
+        NotFound if program_exists(&p.args[0]) => {
             let msg = format!("{name}: the program that runs it (its #! line) is missing");
             fail(msg, 126)
         }
@@ -892,6 +892,13 @@ fn start(
         status: None,
     });
     Ok(output)
+}
+
+/// Whether a command's file is there, at its path or in `PATH`.
+fn program_exists(name: &OsStr) -> bool {
+    let path = std::env::var_os("PATH").filter(|_| !name.as_bytes().contains(&b'/'));
+    // Without folders, `split_paths` gives an empty one: `name` as it is.
+    std::env::split_paths(&path.unwrap_or_default()).any(|dir| dir.join(name).is_file())
 }
 
 /// A command ready to start (see `start`), with the files of its redirections open.
@@ -1078,12 +1085,15 @@ fn wait_job(shared: &Mutex<Job>, how: Wait) -> Waited {
     waited
 }
 
-/// Waits for a background job. Ctrl-C stops the wait.
+/// Waits for a background job. Ctrl-C stops the wait, also when it ended the job too.
 fn wait_background(py: Python, job: &Mutex<Job>) -> PyResult<()> {
-    while let Waited::Interrupted = py.detach(|| wait_job(job, Wait::Background)) {
+    loop {
+        let waited = py.detach(|| wait_job(job, Wait::Background));
         py.check_signals()?;
+        if let Waited::Done = waited {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 /// After waiting: a stopped job goes in the table, and the code that ran it stops, as on Ctrl-C. A
@@ -1096,19 +1106,25 @@ fn finish(py: Python, job: Shared, waited: Waited, out: Option<&OsStr>) -> PyRes
         let _ = io::stdout().flush();
         return Err(PyKeyboardInterrupt::new_err(()));
     }
+    let interrupted = |s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGINT;
+    if (lock(&job).children.iter()).any(|c| c.status.is_some_and(interrupted)) {
+        return Err(PyKeyboardInterrupt::new_err(()));
+    }
     check(py, &lock(&job), out)
 }
 
 /// Turns exit statuses into exceptions (pipefail: any failing command fails the pipeline).
 fn check(py: Python, job: &Job, out: Option<&OsStr>) -> PyResult<()> {
-    let interrupted = |s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGINT;
-    if (job.children.iter()).any(|c| c.status.is_some_and(interrupted)) {
-        return Err(PyKeyboardInterrupt::new_err(()));
-    }
     let Some((c, how, code)) = job.failure() else {
         return Ok(());
     };
-    let err = shell_error(py, format!("'{}' {how}", display(&c.args)), code, &c.args);
+    // The start of a long one: 100 arguments are more than 120 characters.
+    let mut cmd = quote(&c.args[..c.args.len().min(100)]);
+    if cmd.len() > 120 {
+        cmd.truncate(cmd.floor_char_boundary(117));
+        cmd.push_str("...");
+    }
+    let err = shell_error(py, format!("{cmd} {how}"), code, &c.args);
     if let Some(o) = out {
         let _ = err.value(py).setattr("out", o);
     }
@@ -1135,6 +1151,15 @@ fn builtin(py: Python, name: &str, args: &[OsString]) -> PyResult<String> {
     if name == "cd" {
         return cd(py, args).map(|_| String::new());
     }
+    if name == "exit" {
+        return Err(match args {
+            [_] => PySystemExit::new_err(0),
+            [_, code] if let Ok(code) = code.to_string_lossy().parse::<i32>() => {
+                PySystemExit::new_err(code)
+            }
+            _ => simple_error(py, "exit: takes one number, or nothing".into()),
+        });
+    }
     if TERM.get().is_none() {
         let msg = format!("{name}: no job control outside the interactive shell");
         return Err(simple_error(py, msg));
@@ -1146,7 +1171,10 @@ fn builtin(py: Python, name: &str, args: &[OsString]) -> PyResult<String> {
                 .iter()
                 .map(|j| lock(j))
                 .filter(|j| j.id > 0)
-                .map(|j| format!("[{}] {}\n", j.id, j.text))
+                .map(|j| {
+                    let state = if j.stopped() { "stopped" } else { "running" };
+                    format!("[{}] {state}  {}\n", j.id, j.text)
+                })
                 .collect())
         }
         "bg" => {

@@ -81,8 +81,8 @@ when you leave."""
 
 END = """
 That's the tutor. Tab completes commands, files and Python names, and Ctrl-R searches
-what you ran before. README.md (or man prsh) has every rule. To leave, press Ctrl-D on
-an empty line in Python mode."""
+what you ran before. README.md (or man prsh) has every rule. To leave, type exit in
+shell mode."""
 
 STYLES = {"    ": "36", "Task:": "1;32", "Answer:": "2"}  # code cyan, task green, answer dim
 

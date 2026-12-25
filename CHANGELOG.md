@@ -3,6 +3,30 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.12.0 (2026-12-25)
+- `exit` ends the shell or the script, also in shell mode, where it was "command not found".
+  `$(exit 3)` ends it with status 3.
+- `$jobs` says whether each job is `running` or `stopped`.
+- An error shows the command with quotes where needed, as `-x` does:
+  `sh -c 'echo a; exit 3' exited with status 3`. It was `'sh -c echo a; exit 3' exited...`.
+- At the prompt, a command run by a `multiprocessing` worker started with the `fork` method leaves the
+  terminal to the shell. It ended the shell with `Input/output error`.
+- `job.wait()` raises `ShellError` for a job ended by SIGINT (`$(kill -INT @(job.pid))`). It ended the
+  script without a message.
+- `$(false)` fails and `$?(false)` is `False` also when a script ignores SIGCHLD, or takes the exit
+  status itself with `os.wait()`. They passed for successes.
+- A script found in `PATH` whose `#!` program is missing says so, with exit code 126, as one run by its
+  path does. It was "command not found".
+- A file's name can't change the terminal's title or colors through `-x` or an error. Control
+  characters show as `?`.
+- Enter after a paste of several statements that ends with `for x in y:` adds a line. It was an error.
+- prsh started in the background on a terminal by something that has ended gives up. It used a whole
+  processor until killed.
+- `examples/backup.prsh notes` counts only the archives of `notes`. It also counted those of
+  `notes-old`, and could delete the archive it had just made. If you copied it, copy it again.
+- `examples/disk-usage.prsh` works when a folder is private, `examples/follow-log.prsh` when a line
+  starts with `-`, and Tab after `env ./ru` with `examples/completions/env.prsh`.
+
 ## 0.11.0 (2026-12-25)
 - **Breaking:** `${NAME}` inside a word is its value, without quotes too, as in
   `$(./configure --prefix=${HOME}/x)`. It was the text `${HOME}`. `@(...)` and `$(...)` work there too,

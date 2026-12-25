@@ -1,7 +1,7 @@
 #!/usr/bin/env prsh
 # Backs a folder up into ~/backups as NAME-DATE.tar.gz, and keeps the newest 5 of that folder.
 #   ./backup.prsh ~/Documents
-import os, sys, time
+import os, re, sys, time
 
 if ${1} is None:
     sys.exit(f"usage: {sys.argv[0]} FOLDER")
@@ -14,7 +14,9 @@ archive = f"{dest}/{name}-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
 $(tar -czf @archive -C @(os.path.dirname(folder)) @name)
 print("saved", archive, $(du -h @archive | cut -f1))
 
-old = sorted(f for f in os.listdir(dest) if f.startswith(name + "-"))[:-5]
+# Only this folder's: `notes-old-...` isn't one of `notes`.
+ours = re.compile(re.escape(name) + r"-\d{8}-\d{6}\.tar\.gz")
+old = sorted(f for f in os.listdir(dest) if ours.fullmatch(f))[:-5]
 for f in old:
     print("removing", f)
     os.remove(os.path.join(dest, f))

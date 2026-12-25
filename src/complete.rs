@@ -58,7 +58,7 @@ impl Completer for Shell {
                 let found = if file {
                     Found::Files(Kind::All)
                 } else {
-                    completing(|| found(&words))
+                    completing(|| completions(&words))
                 };
                 let found = match found {
                     Found::Files(kind) => files(word, kind),
@@ -88,7 +88,7 @@ enum Found {
     Words(Vec<String>),
 }
 
-/// Runs what may call completion files (`found`). Their commands then leave the terminal to the
+/// Runs what may call completion files (`completions`). Their commands then leave the terminal to the
 /// line editor (`run::COMPLETING`), and Ctrl-C, a key in the editor's raw mode, sends SIGINT again,
 /// so it stops a command or a loop that takes too long.
 fn completing<T>(f: impl FnOnce() -> T) -> T {
@@ -109,7 +109,7 @@ fn completing<T>(f: impl FnOnce() -> T) -> T {
 
 /// Completes the last of `words`, a command line: the command for the first word (a name, or the
 /// path of a program), then prsh's own commands, or the command's completion file.
-fn found(words: &[String]) -> Found {
+fn completions(words: &[String]) -> Found {
     let [first, .., word] = words else {
         return match words.concat() {
             path if path.contains('/') => Found::Files(Kind::Programs),
@@ -138,7 +138,7 @@ fn found(words: &[String]) -> Found {
 /// own (`sudo.prsh`: `return prsh_complete(words[1:])`). A list, or `None` for files.
 #[pyfunction]
 fn prsh_complete(words: Vec<String>) -> Option<Vec<String>> {
-    match found(&words) {
+    match completions(&words) {
         Found::Words(w) => Some(w),
         Found::Files(_) => None,
     }

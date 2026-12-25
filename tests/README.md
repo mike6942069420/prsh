@@ -74,7 +74,7 @@ Each test runs the real binary (mostly `prsh -c`, also script files, modules and
 - **ctrl_c_while_a_named_pipe_opens:** Ctrl-C stops `$(cat < pipe)` when nothing writes to the pipe.
 - **commands_get_default_signals:** children have no blocked or ignored signals.
 - **an_ignored_sigchld_is_not_inherited:** prsh started with SIGCHLD ignored still gets exit statuses.
-- **long_failed_commands:** a long command in an error message is cut on a character boundary.
+- **long_failed_commands:** a long command in an error message has its quotes and is cut on a character boundary.
 - **background_commands_are_collected:** finished background commands leave no zombies.
 - **success_as_a_bool:** `$?` gives `True` or `False`, also for `cd`. A command that can't start still raises (127, 1). Ctrl-C raises `KeyboardInterrupt`.
 - **background_jobs:** `$(cmd &)` gives a job: `running`, `pid`, its `repr`, `wait()` twice raising the status kept after it was collected. A pipeline's pid is its last command's. `kill()` of a pipeline and of a stopped job (143). Ctrl-C stops `wait()` but not the job. Several jobs at once.
@@ -118,6 +118,14 @@ Each test runs the real binary (mostly `prsh -c`, also script files, modules and
 - **a_folder_that_is_not_utf8:** a script in such a folder has its right `__file__`, and imports the modules next to it.
 - **a_line_too_big_for_memory:** a stream's line that never ends is an error, as such a value is.
 - **completing_kill:** Tab after `kill` lists the user's processes, also when one ends meanwhile.
+- **a_missing_interpreter_on_the_path:** a script found in `PATH` whose `#!` program doesn't exist says so, with exit code 126.
+- **a_job_ended_by_sigint:** `job.wait()` raises `ShellError` for a job that SIGINT ended, and the script goes on.
+- **a_lost_exit_status:** a command whose exit status something else took (SIGCHLD ignored by the script) isn't a success.
+- **control_characters_in_messages:** a file's name with escape sequences doesn't reach the terminal through `-x`, a failure or a redirection's error.
+- **backup_example:** `backup.prsh notes` deletes old archives of `notes` only, not of `notes-old`, and never the one it just made.
+- **disk_usage_example:** `disk-usage.prsh` shows what `du` could read when a folder is private.
+- **completing_env:** Tab after `env ./ru` lists files.
+- **exit_builtin:** `exit` with and without a status, in a function, as a value, with `$?` and in a `try`, always runs the exit handlers. Anything but one number, or a pipeline, is an error.
 
 ## `interactive.rs`
 
@@ -129,7 +137,7 @@ Each test starts prsh in a pseudo-terminal, in a fresh folder that is also `HOME
 - **a_failed_start_does_not_wait:** `$(sleep 15 | nosuch &)` and the same with `|` fail at once, without waiting for `sleep`.
 - **ctrl_z_stops_the_line:** after Ctrl-Z the rest of the line doesn't run, and `fg` still resumes the command. Code that catches the stop prints after its message. `bg` resumes the command in the background.
 - **started_in_the_background:** a background command has an empty stdin. `$(prsh < /dev/tty &)` waits for `fg` before it takes the terminal.
-- **the_terminal_goes_back:** after prsh, the `sh` that started it still reads the terminal.
+- **the_terminal_goes_back:** after prsh, the `sh` that started it still reads the terminal. A process that prsh forked (`os.fork()`) doesn't give it back as it ends.
 - **ctrl_d_with_a_job:** the first Ctrl-D warns when a job is left, stopped or running, a second one right after leaves. A command in between starts over.
 - **no_controlling_terminal:** `setsid prsh` starts and runs commands, without job control.
 - **the_terminal_is_gone:** once its terminal is closed, prsh ends without a signal that says so (SIGHUP ignored, or not sent since it isn't the controlling terminal): at its prompt, while it waits to know where the cursor is, and in the background.
@@ -164,6 +172,11 @@ Each test starts prsh in a pseudo-terminal, in a fresh folder that is also `HOME
 - **a_block_typed_ahead:** a block typed while a command runs is taken as at the prompt.
 - **alt_dot_and_unfinished_commands:** Alt-. passes over the commands of the history that aren't whole.
 - **a_block_that_is_an_error_so_far:** in a block typed line by line, a line that is an error so far (`nonlocal count` before `count` is set) doesn't end it.
+- **commands_of_a_forked_worker:** the commands of a `multiprocessing` worker leave the terminal to the shell.
+- **a_paste_that_ends_with_a_colon:** Enter after a paste of several statements that ends with `for ...:` adds a line.
+- **started_in_an_orphaned_group:** prsh ends when it is in the background and nothing can bring it back, rather than ask for the terminal forever.
+- **jobs_says_what_is_stopped:** `$jobs` shows `stopped` for a pipeline stopped by Ctrl-Z and for a background command that reads the terminal, and `running` after `bg`.
+- **typing_exit:** `exit 5` in shell mode leaves with status 5.
 
 ## Not tested
 

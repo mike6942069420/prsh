@@ -287,7 +287,7 @@ fn everyday_session() {
     p.line("print('par' + 'tial', end='')");
     p.expect("partial");
     p.line("$(sh -c 'exit 4')");
-    p.expect("ShellError: 'sh -c exit 4' exited with status 4");
+    p.expect("ShellError: sh -c 'exit 4' exited with status 4");
     p.line("print('still' + ' here')");
     p.expect("still here");
     // As in Python, the debugger can look at the last error.
@@ -346,7 +346,7 @@ fn ctrl_c_and_ctrl_z() {
     p.send_now("\x1a");
     p.expect("[1] stopped  sleep 1");
     p.line("$jobs");
-    p.expect("[1] sleep 1");
+    p.expect("[1] stopped  sleep 1\n");
     p.line("$fg");
     p.line("print('back' + ' again')");
     p.expect("back again");
@@ -357,7 +357,7 @@ fn ctrl_c_and_ctrl_z() {
     p.send_now("\x1a");
     p.expect("[1] stopped  false | sleep 1");
     p.line("$fg");
-    p.expect("ShellError: 'false' exited with status 1");
+    p.expect("ShellError: false exited with status 1");
     // A job stopped again keeps its number.
     p.line("$(sleep 30)");
     p.pause(300);
@@ -412,7 +412,7 @@ fn ctrl_c_and_ctrl_z() {
     p.send("\r");
     p.expect("[1] exited with status 5  sh -c 'sleep 0.5; exit 5' &");
     p.line("j.wait()");
-    p.expect("ShellError: 'sh -c sleep 0.5; exit 5' exited with status 5");
+    p.expect("ShellError: sh -c 'sleep 0.5; exit 5' exited with status 5");
     // `kill()` also ends what its commands started.
     p.line("j = $(sh -c 'sleep 30 & echo $! > pid; wait' &)");
     p.pause(300);
@@ -516,6 +516,11 @@ fn the_terminal_goes_back() {
     ));
     p.expect(":~]@•$()");
     p.host("\x18");
+    // Not as a process that it forked ends.
+    p.line("import os");
+    p.line("if (pid := os.fork()) == 0: $(exit 3)");
+    p.line("print('child', os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))");
+    p.expect("child 3\n");
     p.send("exit()\r");
     p.expect("\nback\n");
     p.send_now("it\r");
@@ -2027,4 +2032,81 @@ fn a_block_that_is_an_error_so_far() {
         p.line(line);
     }
     p.expect("42\n");
+}
+
+/// The commands of a forked process (`multiprocessing`'s workers) leave the terminal to the shell,
+/// as those of a thread do.
+#[test]
+fn commands_of_a_forked_worker() {
+    let rc = "import multiprocessing\ndef work(n):\n    $(sleep 0.4)\n    return n * 7\n";
+    let mut p = Pty::start("forked", &[(".prshrc", rc)]);
+    p.line("pool = multiprocessing.get_context('fork').Pool(2)");
+    p.line("found = pool.map_async(work, [6, 7, 8, 9])");
+    p.pause(600);
+    p.line("print('still ' + 'here')");
+    p.expect("still here\n");
+    p.line("found.get(9)");
+    p.expect("[42, 49, 56, 63]");
+}
+
+/// A paste of several statements that ends with a block's first line goes on, as the line alone.
+#[test]
+fn a_paste_that_ends_with_a_colon() {
+    let mut p = Pty::start("paste_colon", &[]);
+    p.send("\x1b[200~n = 6\nfor i in [1, 7]:\x1b[201~");
+    p.send("\r");
+    p.pause(300);
+    p.send("print(i * n)\r\r");
+    p.expect("\n6\n42\n");
+}
+
+/// Started in the background by something that has ended, prsh can't wait for the terminal: no
+/// signal stops it, as nothing could resume it. It ends rather than ask again and again.
+#[test]
+fn started_in_an_orphaned_group() {
+    let mut p = Pty::start("orphan", &[]);
+    let bin = env!("CARGO_BIN_EXE_prsh");
+    let run = format!("sleep 0.3; echo $$ > pid; exec {bin} < /dev/tty > /dev/tty");
+    std::fs::write(p.home.join("start"), format!("sh -c '{run}' &")).unwrap();
+    p.line("$(sh start)");
+    p.pause(2000);
+    let pid = std::fs::read_to_string(p.home.join("pid")).unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
+    let left = unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
+    assert!(!left, "it still ran");
+}
+
+/// `$jobs` tells which jobs are stopped: by Ctrl-Z, or as they read the terminal in the background.
+#[test]
+fn jobs_says_what_is_stopped() {
+    let mut p = Pty::start("jobs_stopped", &[]);
+    p.line("$(sleep 30 | sleep 31)");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.expect("[1] stopped  sleep 30 | sleep 31");
+    p.line("reader = $(sh -c 'read x < /dev/tty' &)");
+    p.pause(300);
+    p.line("$jobs");
+    p.expect("[1] stopped  sleep 30 | sleep 31\n[2] stopped  sh -c 'read x < /dev/tty' &\n");
+    p.line("$(bg 1)");
+    p.expect("[1] sleep 30 | sleep 31\n");
+    p.pause(100);
+    p.line("reader.kill()");
+    p.pause(300);
+    p.line("$jobs");
+    p.expect("[2] was killed by signal 15");
+    p.expect("[1] running  sleep 30 | sleep 31\n");
+    p.line("$fg");
+    p.pause(300);
+    p.send_now("\x03");
+    p.expect("^C\n[tester@");
+}
+
+/// `exit` leaves, in shell mode as in bash.
+#[test]
+fn typing_exit() {
+    let mut p = Pty::start("typing_exit", &[]);
+    p.host("\x18");
+    p.send("exit 5\r");
+    assert_eq!(p.exit_code(), 5);
 }

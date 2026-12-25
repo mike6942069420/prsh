@@ -391,8 +391,10 @@ fn unfinished(input: &str) -> bool {
     if !block && !last.ends_with('\\') {
         code.push('\n'); // a block that ends there is whole
     }
+    // A paste may hold several statements, which "single" doesn't take.
+    let mode = if block { "single" } else { "exec" };
     let more = Python::attach(|py| {
-        let names = [("code", code)].into_py_dict(py)?;
+        let names = [("code", &*code), ("mode", mode)].into_py_dict(py)?;
         py.run(MORE, Some(&names), None)?;
         names.as_any().get_item("more")?.extract()
     });
@@ -403,5 +405,5 @@ fn unfinished(input: &str) -> bool {
 const MORE: &CStr = c"
 import codeop, warnings
 with warnings.catch_warnings(action='ignore'):
-    more = codeop.compile_command(code, '<stdin>', 'single') is None
+    more = codeop.compile_command(code, '<stdin>', mode) is None
 ";

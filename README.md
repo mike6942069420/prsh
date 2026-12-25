@@ -153,7 +153,8 @@ them too. Scripts to learn from or start with are in the [`examples`](examples) 
 - **`-c CODE`:** run `CODE`.
 - **`-x`:** print each command to stderr before it runs, after expansion (globs, `@name`, `~`)
   and with quotes where needed, so you see exactly what runs and where each argument ends:
-  `+ git commit -m 'it'\''s done'`, `+ ls a.txt b.txt | grep a > out.txt`.
+  `+ git commit -m 'it'\''s done'`, `+ ls a.txt b.txt | grep a > out.txt`. A control character,
+  which the terminal would obey, shows as `?`, as in errors.
 - **`-i`:** after the script, `-c` or `-`, start the interactive shell in its namespace, whatever
   happened (an error, `exit()`, Ctrl-C), with the script's names and arguments, and without
   `~/.prshrc`: look at a script's state after it fails, or use a file of your own instead of
@@ -312,13 +313,17 @@ They run inside prsh, so they can't be used in a pipeline, be redirected, or end
 - **`cd`:** `cd` alone goes home, `cd -` goes to the previous directory. It updates `PWD`, which prsh
   also sets as it starts, and `OLDPWD`.
 - **`jobs`, `fg`, `bg`:** in the interactive shell, Ctrl-Z suspends the running command, and the rest
-  of what you typed doesn't run, as after Ctrl-C. `$jobs` lists the jobs, `$fg` / `$(fg 2)`
-  resumes one in the foreground, and `$bg` resumes one in the background. There, a command that
-  another thread runs has an empty stdin, and Ctrl-Z does nothing to it.
-- **Exit:** `exit()` or Ctrl-D, after Ctrl-X when the shell is in **shell mode**, as it is at start.
-  If there are jobs left, the first Ctrl-D only says so, and a second one leaves. Ctrl-C stops the
-  running command or Python code, without a traceback: the prompt comes back, and a script ends as
-  if killed by Ctrl-C, like bash. To clean up first, catch `KeyboardInterrupt`.
+  of what you typed doesn't run, as after Ctrl-C. `$jobs` lists the jobs, `running` or `stopped`,
+  `$fg` / `$(fg 2)` resumes one in the foreground, and `$bg` resumes one in the background. There, a
+  command that another thread or a forked process runs has an empty stdin, and Ctrl-Z does nothing
+  to it.
+- **`exit`:** ends the shell, or the script, as Python's `exit()` does. `$(exit 3)` ends it with
+  status 3.
+
+At the prompt, Ctrl-D on an empty line leaves too (after Ctrl-X in **shell mode**, whose line has
+`$()`). If there are jobs left, the first Ctrl-D only says so, and a second one leaves. Ctrl-C stops
+the running command or Python code, without a traceback: the prompt comes back, and a script ends as
+if killed by Ctrl-C, like bash. To clean up first, catch `KeyboardInterrupt`.
 
 ## Interactive shell
 
@@ -481,15 +486,15 @@ at Python's speed: several times faster than bash and zsh.
 
 | Shell | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| **prsh 0.11** | **9.6 ms** | **304 ms** | **20 ms** | **24 ms** | **13 MiB** |
-| dash 0.5.13 | 0.4 ms | 289 ms | 82 ms | 85 ms | 2.6 MiB |
-| bash 5.3 | 1.2 ms | 365 ms | 137 ms | 470 ms | 4.1 MiB |
-| zsh 5.9 | 1.6 ms | 397 ms | 55 ms | 365 ms | 4.4 MiB |
-| fish 4.9 | 1.0 ms | 302 ms | 1,254 ms | 2,532 ms | 8.1 MiB |
-| nushell 0.117 | 6.7 ms | 431 ms | 76 ms | 50 ms | 32 MiB |
-| xonsh 0.25 | 113 ms | 7,006 ms | 121 ms | 155 ms | 45 MiB |
-| PowerShell 7.7 | 60 ms | 503 ms | 202 ms | 869 ms | 88 MiB |
-| Python 3.14 (reference) | 9.0 ms | 316 ms | 20 ms | 30 ms | 12 MiB |
+| **prsh 0.12** | **10 ms** | **298 ms** | **19 ms** | **24 ms** | **13 MiB** |
+| dash 0.5.13 | 0.4 ms | 284 ms | 80 ms | 84 ms | 2.6 MiB |
+| bash 5.3 | 1.1 ms | 352 ms | 136 ms | 459 ms | 4.1 MiB |
+| zsh 5.9 | 1.7 ms | 377 ms | 54 ms | 354 ms | 4.3 MiB |
+| fish 4.9 | 1.0 ms | 290 ms | 1,261 ms | 2,494 ms | 8.4 MiB |
+| nushell 0.117 | 6.7 ms | 418 ms | 75 ms | 49 ms | 32 MiB |
+| xonsh 0.25 | 113 ms | 7,003 ms | 120 ms | 159 ms | 45 MiB |
+| PowerShell 7.7 | 60 ms | 486 ms | 197 ms | 842 ms | 87 MiB |
+| Python 3.14 (reference) | 9.0 ms | 307 ms | 18 ms | 29 ms | 12 MiB |
 
 - **Startup:** running an empty command, from launch to exit.
 - **1,000 commands:** running the `true` program 1,000 times.
@@ -504,7 +509,7 @@ was pinned to the processor's 8 fast threads. Its other 16 are slower Zen 5c cor
 times vary from run to run. Python isn't a shell: it is the same work in plain `python3`, with
 `subprocess` for the commands.
 
-Startup is where prsh loses: about 8 ms more than bash, which is Python starting. You won't
+Startup is where prsh loses: about 9 ms more than bash, which is Python starting. You won't
 notice it at a prompt, but a prsh script that another program runs thousands of times will.
 
 Nearly all of the time is Python's and the kernel's, so every release measures about the same. Since
@@ -519,20 +524,21 @@ above.
 
 | Version | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| 0.11.0 | 10.2 ms | 305 ms | 20.3 ms | 24.8 ms | 13.3 MiB |
-| 0.10.0 | 9.1 ms | 304 ms | 19.2 ms | 23.4 ms | 13.5 MiB |
-| 0.9.0 | 9.3 ms | 304 ms | 19.7 ms | 23.5 ms | 13.3 MiB |
-| 0.8.0 | 9.2 ms | 305 ms | 19.1 ms | 23.4 ms | 13.4 MiB |
-| 0.7.1 | 9.0 ms | 303 ms | 19.3 ms | 23.5 ms | 13.4 MiB |
-| 0.7.0 | 9.4 ms | 303 ms | 19.6 ms | 23.5 ms | 13.5 MiB |
-| 0.6.0 | 9.1 ms | 306 ms | 19.4 ms | 23.5 ms | 13.3 MiB |
-| 0.5.0 | 9.0 ms | 303 ms | 19.6 ms | 23.4 ms | 13.3 MiB |
-| 0.4.1 | 9.1 ms | 304 ms | 19.5 ms | 23.2 ms | 13.3 MiB |
-| 0.4.0 | 9.3 ms | 304 ms | 19.1 ms | 23.2 ms | 13.4 MiB |
-| 0.3.0 | 9.2 ms | 304 ms | 19.2 ms | 23.7 ms | 13.3 MiB |
-| 0.2.1 | 9.1 ms | 303 ms | 19.0 ms | 23.4 ms | 13.2 MiB |
-| 0.2.0 | 9.2 ms | 304 ms | 19.3 ms | 23.2 ms | 13.4 MiB |
-| 0.1.0 | 9.1 ms | 305 ms | 19.5 ms | 23.5 ms | 13.4 MiB |
+| 0.12.0 | 10.3 ms | 296 ms | 18.7 ms | 24.0 ms | 13.3 MiB |
+| 0.11.0 | 10.1 ms | 294 ms | 19.1 ms | 23.8 ms | 13.2 MiB |
+| 0.10.0 | 9.1 ms | 293 ms | 18.3 ms | 23.3 ms | 13.5 MiB |
+| 0.9.0 | 9.4 ms | 292 ms | 18.5 ms | 23.5 ms | 13.4 MiB |
+| 0.8.0 | 9.1 ms | 293 ms | 18.6 ms | 23.8 ms | 13.4 MiB |
+| 0.7.1 | 9.1 ms | 294 ms | 18.1 ms | 23.2 ms | 13.4 MiB |
+| 0.7.0 | 9.3 ms | 292 ms | 18.2 ms | 23.5 ms | 13.3 MiB |
+| 0.6.0 | 9.3 ms | 293 ms | 18.6 ms | 24.1 ms | 13.3 MiB |
+| 0.5.0 | 9.3 ms | 295 ms | 18.3 ms | 23.7 ms | 13.3 MiB |
+| 0.4.1 | 9.3 ms | 295 ms | 18.5 ms | 23.2 ms | 13.3 MiB |
+| 0.4.0 | 9.1 ms | 294 ms | 18.4 ms | 23.1 ms | 13.3 MiB |
+| 0.3.0 | 8.9 ms | 296 ms | 18.3 ms | 23.3 ms | 13.2 MiB |
+| 0.2.1 | 9.1 ms | 295 ms | 18.4 ms | 23.7 ms | 13.4 MiB |
+| 0.2.0 | 9.2 ms | 296 ms | 18.6 ms | 23.2 ms | 13.4 MiB |
+| 0.1.0 | 9.1 ms | 295 ms | 18.3 ms | 23.0 ms | 13.4 MiB |
 
 </details>
 
@@ -619,7 +625,7 @@ print (^seq 200000 | lines | into int | math sum)
 
 ## Project status
 
-Version 0.11. See the [changelog](CHANGELOG.md) for what changed.
+Version 0.12. See the [changelog](CHANGELOG.md) for what changed.
 
 - [x] The language: `$` commands, `@` values, `${NAME}`, pipes, redirections, globs, background
   jobs, failures as exceptions or as `True` / `False`.

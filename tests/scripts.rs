@@ -576,6 +576,7 @@ fn random_commands_match_bash() {
                 let d = dir_with(&format!("random/{thread}"), &names.map(|name| (name, name)));
                 let mut shell = Command::new(shell);
                 shell.args(args).current_dir(&d).env("HOME", &d);
+                shell.env_remove("OLDPWD"); // bash's `~-`, which prsh doesn't have
                 let o = output(shell.env("LC_ALL", "C.UTF-8").env("A", "v1"));
                 let folders = ["", "dir", "dir/b"].map(|f| std::fs::read_dir(d.join(f)).unwrap());
                 let files = folders.into_iter().flatten().map(|e| e.unwrap().path());
@@ -919,12 +920,12 @@ fn an_ignored_sigchld_is_not_inherited() {
 /// The error of a long command is cut, on a character: `é` is two bytes.
 #[test]
 fn long_failed_commands() {
-    let a = "a".repeat(110);
+    let a = "a".repeat(109);
     fails(
         "long",
         &format!("$(false {a}{})", "é".repeat(10)),
         1,
-        &format!("ShellError: 'false {a}...' exited with status 1"),
+        &format!("ShellError: false '{a}... exited with status 1"),
     );
 }
 
@@ -1193,7 +1194,7 @@ except ShellError as e:
                     127 command not found: nosuchcmd_xyz\n\
                     127 command not found: ./nosuch\n\
                     126 ./f: Permission denied\n\
-                    137 'sh -c kill -9 $$' was killed by signal 9 (Killed)\n\
+                    137 sh -c 'kill -9 $$' was killed by signal 9 (Killed)\n\
                     1 cd: nope: No such file or directory\n\
                     126 ls: Argument list too long\n\
                     1 cat: missing_xyz: No such file or directory\n";
@@ -1230,7 +1231,7 @@ fn exit_codes() {
 fn a_custom_excepthook() {
     let code = "import sys\nsys.excepthook = lambda t, v, tb: print('hook:', v)\n$(sh -c 'exit 7')";
     let o = prsh("excepthook", code);
-    let shown = "hook: 'sh -c exit 7' exited with status 7\n";
+    let shown = "hook: sh -c 'exit 7' exited with status 7\n";
     assert_eq!((o.out.as_str(), o.err.as_str(), o.code), (shown, "", 7));
 }
 
@@ -1377,7 +1378,7 @@ fn tracebacks_show_the_users_line_unmarked() {
         o.err
     );
     let o = prsh("traceback_c", "x = 1\n$(false)");
-    let end = "line 2, in <module>\n    $(false)\nShellError: 'false' exited with status 1\n";
+    let end = "line 2, in <module>\n    $(false)\nShellError: false exited with status 1\n";
     assert!(o.err.ends_with(end), "{}", o.err);
     // The same for a syntax error (Python reads the line from the file). On a line the
     // translation didn't change, the ^ stays.
@@ -1964,4 +1965,150 @@ found = kill.complete(['kill', ''])
 print(str(os.getpid()) in found, '4194305' in found, 'self' in found)"
     );
     ok("kill", &code, "True False False\n");
+}
+
+/// A script found in `PATH` whose `#!` program doesn't exist says so, as one given by its path does.
+#[test]
+fn a_missing_interpreter_on_the_path() {
+    let d = dir_with("badbang", &[("bin/tool", "#!/no/such/shell\n")]);
+    std::fs::set_permissions(d.join("bin/tool"), PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        d.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let o = output(command(&d, &["-c", "$tool"]).env("PATH", path));
+    assert_eq!(o.code, 126, "{}", o.err);
+    assert!(o.err.contains("#! line"), "{}", o.err);
+}
+
+/// A job that SIGINT ended failed, like any other: nobody pressed Ctrl-C.
+#[test]
+fn a_job_ended_by_sigint() {
+    let code = "
+job = $(sleep 30 &)
+$(kill -INT @(job.pid))
+try:
+    job.wait()
+except ShellError as e:
+    print(e.code)
+print('after')";
+    ok("job_sigint", code, "130\nafter\n");
+}
+
+/// When something else took a command's exit status, it isn't a success.
+#[test]
+fn a_lost_exit_status() {
+    let code = "
+import signal
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # the kernel then drops them
+print($?(false))
+$(false)
+print('not reached')";
+    let o = prsh("lost_status", code);
+    assert_eq!(o.out, "False\n");
+    assert_ne!(o.code, 0);
+}
+
+/// A file's name can't give orders to the terminal through `-x` or an error, as through Tab.
+#[test]
+fn control_characters_in_messages() {
+    let d = dir_with("control", &[("x\x1b]0;title\x07", "")]);
+    let missing = "import os\n$(cat < @(os.listdir()[0] + '/y'))";
+    for code in ["$(true x*)", "$(false x*)", missing] {
+        let o = run_in(&d, &["-x", "-c", code], "");
+        assert!(o.err.contains("title"), "{:?}", o.err);
+        assert!(!o.err.contains(['\x1b', '\x07']), "{:?}", o.err);
+    }
+}
+
+/// `examples/backup.prsh` deletes old archives of its folder only, not those of `notes-old` after a
+/// backup of `notes`, nor the one it just made.
+#[test]
+fn backup_example() {
+    let d = dir_with("backup", &[("notes/a", "")]);
+    std::fs::create_dir(d.join("backups")).unwrap();
+    for i in 1..=6 {
+        for name in ["notes", "notes-old"] {
+            let file = format!("backups/{name}-2020010{i}-000000.tar.gz");
+            std::fs::write(d.join(file), "").unwrap();
+        }
+    }
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/backup.prsh");
+    let o = run_in(&d, &[script, "notes"], "");
+    assert_eq!(o.code, 0, "{}", o.err);
+    let files = std::fs::read_dir(d.join("backups")).unwrap();
+    let mut files: Vec<_> = files
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 11, "{files:?}");
+    assert!(
+        files[4].starts_with("notes-2") && !files[4].contains("-2020"),
+        "{files:?}"
+    );
+}
+
+/// `examples/disk-usage.prsh` shows what `du` could read, also when a folder is private.
+#[test]
+fn disk_usage_example() {
+    let d = dir_with("disk_usage", &[("private/a", ""), ("open/b", "")]);
+    std::fs::set_permissions(d.join("private"), PermissionsExt::from_mode(0o000)).unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/disk-usage.prsh");
+    let o = run_in(&d, &[script], "");
+    std::fs::set_permissions(d.join("private"), PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("open"), "{}", o.out);
+}
+
+/// `examples/completions/env.prsh` leaves a program's path (`env ./ru`) to Tab, which lists files.
+#[test]
+fn completing_env() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/completions");
+    let code = format!(
+        "
+import sys
+sys.path.insert(0, {folder:?})
+import env
+env.prsh_complete = lambda words: None if '/' in words[-1] else ['ls']
+print(env.complete(['env', './ru']), 'HOME=' in env.complete(['env', '']))"
+    );
+    ok("completing_env", &code, "None True\n");
+}
+
+/// `$(exit)` leaves as Python's `exit()` does: with a status, also inside a function, and with the
+/// exit handlers run.
+#[test]
+fn exit_builtin() {
+    let bye = "import atexit\natexit.register(print, 'bye')\n";
+    for (line, code) in [
+        ("$exit", 0),
+        ("$(exit)", 0),
+        ("$(exit 3)", 3),
+        ("def f(n): $(exit @n)\nf(4)", 4),
+        ("x = $(exit 5)", 5),
+        ("$?(exit 6)", 6),
+        ("try: $(exit 7)\nexcept Exception: print('caught')", 7),
+    ] {
+        let o = prsh(
+            "exit_builtin",
+            &format!("{bye}{line}\nprint('not reached')"),
+        );
+        assert_eq!(
+            (o.out.as_str(), o.code),
+            ("bye\n", code),
+            "{line}: {}",
+            o.err
+        );
+        assert_eq!(o.err, "", "{line}");
+    }
+    for line in ["$(exit now)", "$(exit 1 2)"] {
+        fails("exit_wrong", line, 1, "exit: takes one number, or nothing");
+    }
+    fails(
+        "exit_piped",
+        "$(true | exit)",
+        1,
+        "exit can't be used in a pipeline",
+    );
 }

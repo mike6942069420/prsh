@@ -6,7 +6,7 @@ COMMANDS = {}  # name or alias -> usage: "[-dErx] [-c working-directory] [-t tar
 
 def commands():
     if not COMMANDS:
-        for line in $(tmux list-commands).splitlines():
+        for line in $*(tmux list-commands):
             # "attach-session (attach) [-dErx] ..."
             m = re.match(r"(\S+)(?: \((\S+)\))? ?(.*)", line)
             COMMANDS[m[1]] = m[3]
@@ -17,8 +17,8 @@ def commands():
 def targets(server):
     """Sessions and windows, of the server that tmux's own options (-L, -S) name."""
     try:
-        sessions = $(tmux @server list-sessions -F "#S").splitlines()
-        return sessions + $(tmux @server list-windows -a -F "#S:#I").splitlines()
+        sessions = $*(tmux @server list-sessions -F "#S")
+        return sessions + $*(tmux @server list-windows -a -F "#S:#I")
     except ShellError:  # no server
         return []
 

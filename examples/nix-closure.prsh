@@ -3,7 +3,7 @@
 #   ./nix-closure.prsh nixpkgs#firefox
 target = ${1} or "/run/current-system"
 sizes = sorted(((int(size), path) for path, size in
-                (line.split() for line in $(nix path-info --recursive --size @target).splitlines())),
+                (line.split() for line in $*(nix path-info --recursive --size @target))),
                reverse=True)
 
 print(f"{len(sizes)} paths, {sum(s for s, _ in sizes) / 2**30:.2f} GiB in all")

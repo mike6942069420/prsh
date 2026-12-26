@@ -9,6 +9,8 @@
   pandoc,
   installShellFiles,
   strace,
+  bashInteractive,
+  util-linux, # `setsid`
 }:
 let
   version = (lib.importTOML ./Cargo.toml).package.version;
@@ -24,7 +26,11 @@ let
       installShellFiles
     ];
     buildInputs = [ python3 ];
-    nativeCheckInputs = [ strace ];
+    nativeCheckInputs = [
+      strace
+      bashInteractive
+      util-linux
+    ];
     # `man prsh`: the README, which is the spec, without what is only for GitHub (man.lua).
     postInstall = ''
       pandoc README.md --from gfm --lua-filter man.lua --standalone --to man \

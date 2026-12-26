@@ -17,7 +17,7 @@ CHANNELS = ["stable", "beta", "nightly"]
 def lines(*args):
     try:
         # "stable-x86_64-unknown-linux-gnu (active, default)", or "no installed toolchains"
-        return [line.split()[0] for line in $(rustup @args).splitlines()
+        return [line.split()[0] for line in $*(rustup @args)
                 if line and not line.startswith("no ")]
     except ShellError:
         return []

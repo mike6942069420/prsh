@@ -6,8 +6,8 @@ Run one with `./basics.prsh` (they have a `#!/usr/bin/env prsh` line) or `prsh b
 | Script | What it shows |
 |---|---|
 | [tutor.prsh](tutor.prsh) | a tutorial in the interactive shell (`prsh -i tutor.prsh`): a lesson for each rule, each with a task it checks before the next |
-| [basics.prsh](basics.prsh) | a tour of the rules: commands, their values, `@`, lists, pipes, `${NAME}`, lines as they come, jobs |
-| [errors.prsh](errors.prsh) | failures as `ShellError`: testing and allowing them with `$?`, their code, output and command |
+| [basics.prsh](basics.prsh) | a tour of the rules: commands, `@`, pipes, `${NAME}`, and what each sign after the `$` gives |
+| [errors.prsh](errors.prsh) | failures: as `ShellError`, as `True` or `False` with `$?`, with their output, errors and code with `$!` |
 | [env.prsh](env.prsh) | environment variables: read, set, add to, unset, for one command |
 | [args.prsh](args.prsh) | `${0}`, `${1}`... and `argparse` |
 | [backup.prsh](backup.prsh) | a dated `tar.gz` of a folder, keeping the newest 5 |
@@ -22,8 +22,8 @@ Run one with `./basics.prsh` (they have a `#!/usr/bin/env prsh` line) or `prsh b
 | [jobs.prsh](jobs.prsh) | background jobs: a server for a check, several at once with a progress line |
 | [retry.prsh](retry.prsh) | runs a command until it succeeds, waiting longer each time |
 | [notify.prsh](notify.prsh) | runs a command, then a desktop notification with its time |
-| [sway-outputs.prsh](sway-outputs.prsh) | runs a command each time a monitor is plugged in or out, from sway's events as they come (`$(cmd \|)`) |
-| [follow-log.prsh](follow-log.prsh) | a notification for each new journal line that matches, read as it comes (`$(cmd \|)`) |
+| [sway-outputs.prsh](sway-outputs.prsh) | runs a command each time a monitor is plugged in or out, from sway's events as they come (`$\|(cmd)`) |
+| [follow-log.prsh](follow-log.prsh) | a notification for each new journal line that matches, read as it comes (`$\|(cmd)`) |
 | [watch-run.prsh](watch-run.prsh) | runs a command again when a file changes |
 | [ip-addresses.prsh](ip-addresses.prsh) | the network interfaces, from `ip`'s JSON |
 | [sysinfo.prsh](sysinfo.prsh) | a summary of the machine |

@@ -7,6 +7,6 @@ def complete(words):
     if any(not w.startswith("-") for w in words[1:-1]):
         return None  # the setting is given: a path
     try:
-        return [line.split()[0] for line in $(getconf -a).splitlines() if line.strip()]
+        return [line.split()[0] for line in $*(getconf -a) if line.strip()]
     except ShellError:
         return []

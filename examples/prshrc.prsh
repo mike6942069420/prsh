@@ -1,7 +1,6 @@
 # An example ~/.prshrc: interactive shells run it at start, in the prompt's namespace.
 # Copy what you like:  cp prshrc.prsh ~/.prshrc
 import os, sys, re, json
-from contextlib import suppress
 from pathlib import Path
 
 ${EDITOR} = "vim"
@@ -9,26 +8,24 @@ ${LESS} = "-R"
 
 # Commands of your own are functions: call them as Python, ll() or mkcd("x").
 def ll(*paths):
-    $(ls -lh --color=auto @paths)
+    $ ls -lh --color=auto @paths
 
 def mkcd(path):
-    $(mkdir -p @path)
-    $(cd @path)
+    $ mkdir -p @path
+    $ cd @path
 
 def up(n=1):
-    $(cd @("/".join([".."] * n)))
+    $ cd @("/".join([".."] * n))
 
 def gitroot():
-    $(cd $(git rev-parse --show-toplevel))
+    $ cd $(git rev-parse --show-toplevel)
 
 # A prompt that shows the folder and the git branch, computed before each prompt.
 class Prompt:
     def __str__(self):
         here = os.getcwd().replace(os.path.expanduser("~"), "~", 1)
-        branch = ""
-        with suppress(ShellError):
-            branch = " \x1b[33m" + $(git branch --show-current 2> /dev/null) + "\x1b[0m"
-        return f"\x1b[34m{here}\x1b[0m{branch} "
+        branch = $!(git branch --show-current).out  # empty outside a repository
+        return f"\x1b[34m{here} \x1b[33m{branch}\x1b[0m{' ' if branch else ''}"
 
 sys.ps1 = Prompt()
 sys.ps2 = "... "

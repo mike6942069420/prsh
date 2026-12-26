@@ -4,8 +4,8 @@
 from collections import Counter
 
 since = ${1} or "1 year ago"
-# A trailing | gives the lines as they come: counted without holding the whole log.
-authors = Counter($(git log --since @since --format=%aN |))
+# $| gives the lines as they come: counted without holding the whole log.
+authors = Counter($|(git log --since @since --format=%aN))
 width = max(map(len, authors), default=0)
 for author, n in authors.most_common():
     print(f"{author:<{width}}  {n:>5}  {'#' * min(n, 50)}")

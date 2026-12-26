@@ -18,7 +18,7 @@ def complete(words):
     if before in ("--uninstall-extension", "--disable-extension", "--enable-proposed-api"):
         if words[0] not in EXTENSIONS:
             try:
-                EXTENSIONS[words[0]] = $(@(words[0]) --list-extensions).splitlines()
+                EXTENSIONS[words[0]] = $*(@(words[0]) --list-extensions)
             except ShellError:
                 return []
         return EXTENSIONS[words[0]]

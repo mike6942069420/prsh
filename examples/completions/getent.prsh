@@ -13,7 +13,7 @@ def complete(words):
     if not given:
         return DATABASES
     try:
-        lines = $(getent @(given[0])).splitlines()
+        lines = $*(getent @(given[0]))
     except ShellError:
         return []
     if given[0].endswith("hosts"):  # the address, then its names

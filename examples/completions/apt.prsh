@@ -17,7 +17,7 @@ OPTIONS = """
 
 def lines(*command):
     try:
-        return $(@command).splitlines()
+        return $*(@command)
     except ShellError:
         return []
 

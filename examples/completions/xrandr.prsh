@@ -14,7 +14,7 @@ OPTIONS = """
 def screen():  # {output: [modes]}: "eDP-1 connected ...", then "   3200x2000  119.97 +"
     found, output = {}, None
     try:
-        lines = $(xrandr -q).splitlines()
+        lines = $*(xrandr -q)
     except ShellError:
         return {}
     for line in lines:

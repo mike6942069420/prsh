@@ -11,6 +11,6 @@ if not command:
 def outputs():
     return sorted(o["name"] for o in json.loads($(swaymsg -r -t get_outputs)) if o["active"])
 
-# -m keeps listening, and a trailing | gives each event as it comes: one line of JSON (-r).
-for event in $(swaymsg -r -m -t subscribe '["output"]' |):
-    $(@command @(outputs()))
+# -m keeps listening, and $| gives each event as it comes: one line of JSON (-r).
+for event in $|(swaymsg -r -m -t subscribe '["output"]'):
+    $ @command @(outputs())

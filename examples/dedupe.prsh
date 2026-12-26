@@ -1,6 +1,6 @@
 #!/usr/bin/env prsh
 # Finds identical files under a folder (default: here): same size first, then same sha256.
-import os, sys
+import os
 from collections import defaultdict
 
 folder = ${1} or "."
@@ -15,7 +15,7 @@ for root, dirs, names in os.walk(folder):
 candidates = [p for paths in by_size.values() if len(paths) > 1 for p in paths]
 by_hash = defaultdict(list)
 if candidates:
-    for line in $(sha256sum @candidates).splitlines():
+    for line in $*(sha256sum @candidates):
         digest, path = line.split("  ", 1)
         by_hash[digest].append(path)
 

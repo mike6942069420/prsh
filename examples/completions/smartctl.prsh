@@ -22,6 +22,6 @@ def complete(words):
     if words[-1].startswith("-"):
         return options(words[0])
     try:
-        return $(lsblk -lnpo NAME).splitlines()
+        return $*(lsblk -lnpo NAME)
     except ShellError:
         return []

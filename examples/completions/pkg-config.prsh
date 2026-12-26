@@ -13,6 +13,6 @@ def complete(words):
     if words[-1].startswith("-"):
         return OPTIONS
     try:
-        return [line.split()[0] for line in $(@(words[0]) --list-all).splitlines() if line.strip()]
+        return [line.split()[0] for line in $*(@(words[0]) --list-all) if line.strip()]
     except ShellError:
         return []

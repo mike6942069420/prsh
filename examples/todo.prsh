@@ -1,17 +1,15 @@
 #!/usr/bin/env prsh
 # Lists the TODO and FIXME comments under a folder (default: here), grouped by file.
+import sys
 from collections import defaultdict
 
 folder = ${1} or "."
-try:
-    found = $(grep -rnIE --exclude-dir=.git --exclude-dir=target "(TODO|FIXME)" @folder)
-except ShellError as e:
-    if e.code != 1:  # 1: nothing found
-        raise
-    found = ""
+found = $! grep -rnIE --exclude-dir=.git --exclude-dir=target "(TODO|FIXME)" @folder
+if found.code > 1:  # 1: nothing found
+    sys.exit(found.err)
 
 by_file = defaultdict(list)
-for line in found.splitlines():
+for line in found.out.splitlines():
     path, number, text = line.split(":", 2)
     by_file[path].append(f"{number:>5}: {text.strip()}")
 

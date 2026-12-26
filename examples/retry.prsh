@@ -9,7 +9,7 @@ times, command = int(sys.argv[1]), sys.argv[2:]
 
 for attempt in range(1, times + 1):
     try:
-        $(@command)  # a list: one argument per element, the first being the command
+        $ @command  # a list: one argument per element, the first being the command
         break
     except ShellError as e:
         if attempt == times:

@@ -17,7 +17,7 @@ def complete(words):
         return COMMANDS
     if args[0] in DEVICE:
         # "Device DD:D4:63:5B:7A:E0 MX Master 4": the address
-        return [line.split()[1] for line in $(bluetoothctl devices).splitlines()
+        return [line.split()[1] for line in $*(bluetoothctl devices)
                 if line.startswith("Device ")]
     if args[0] in SWITCH:
         return ["on", "off"]

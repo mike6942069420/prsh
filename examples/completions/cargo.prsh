@@ -5,7 +5,7 @@ import json
 def commands():
     # "Installed Commands:", then one indented line each: name, then a description.
     try:
-        return [line.split()[0] for line in $(cargo --list).splitlines()[1:] if line.strip()]
+        return [line.split()[0] for line in $*(cargo --list)[1:] if line.strip()]
     except ShellError:
         return []
 
@@ -23,7 +23,7 @@ def complete(words):
     if len(words) == 2:
         if typed.startswith("+"):
             try:
-                return ["+" + t.split()[0] for t in $(rustup toolchain list).splitlines()]
+                return ["+" + t.split()[0] for t in $*(rustup toolchain list)]
             except ShellError:
                 return []
         return commands()

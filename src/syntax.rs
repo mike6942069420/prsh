@@ -1,8 +1,8 @@
 //! Source rewriting and shell parsing.
 //!
 //! `translate` turns prsh code into plain Python, keeping every line on the same line:
-//! - `$word` / `$(...)` (and `$?word` / `$?(...)`) become
-//!   `__prsh_sh__(mode, "shell text", slot, slot, ...)`
+//! - a command (`$name`, `$(cmd)`, or `$ cmd` to the end of the line, and the same after a sign, as
+//!   in `$?name`) becomes `__prsh_sh__(sign, "shell text", slot, slot, ...)`
 //! - `${NAME}` becomes `__prsh_env__["NAME"]`
 //!
 //! The shell text is parsed twice by the same parser (`Sc::shell`): once here, to find where
@@ -12,12 +12,11 @@
 
 use std::cell::{Cell, OnceCell};
 use std::ops::Range;
+use unicode_ident::{is_xid_continue, is_xid_start};
 
-pub const RUN: u8 = 0; // statement on its own: output goes to the terminal
-pub const CAPTURE: u8 = 1; // value is used: stdout is returned as a str
-pub const BACKGROUND: u8 = 2; // ending with &: returns the job
-pub const STATUS: u8 = 3; // `$?`: returns whether it succeeded
-pub const STREAM: u8 = 4; // ending with |: returns its lines, as they come
+/// What may follow a `$`, to say what Python gets from the command (see `run::sh`). None of them
+/// may start a name or a path: `$n` would make `$nix` ambiguous, and `$/` a mistyped path.
+pub const SIGNS: &[u8] = b"*?!|&";
 
 #[derive(Debug)]
 pub struct SynErr {
@@ -33,7 +32,6 @@ pub enum Part {
     Lit(String, bool),
     /// Index of a value passed by Python.
     Slot(usize),
-    Env(String),
 }
 
 #[derive(Debug)]
@@ -65,19 +63,34 @@ pub const REDIRECTIONS: [(&str, RedirKind); 7] = [
     (">", RedirKind::Out),
 ];
 
+/// What other shells have, and what to write instead. A longer one is before those it starts with.
+const UNSUPPORTED: [(&str, &str); 10] = [
+    (
+        "||",
+        "|| is not supported: test the command with $? in Python instead",
+    ),
+    (
+        "&&",
+        "&& is not supported: write one command per line, a failure stops the rest",
+    ),
+    ("&>", "&> is not supported: write > file 2>&1"),
+    ("<(", "<(...) is not supported: write to a file first"),
+    (">(", ">(...) is not supported: write to a file first"),
+    ("`", "`...` is not supported: write $(...)"),
+    ("&", "to run it in the background, start it with $&"),
+    (";", "; is not supported: write one command per line"),
+    ("(", "unexpected ( (quote it)"),
+    (
+        ")",
+        "unexpected ) (quote it, or write the command in $(...) when more follows)",
+    ),
+];
+
 #[derive(Debug, Default)]
 pub struct Cmd {
     pub words: Vec<Word>,
     /// Each with its file, or an empty word for `2>&1`.
     pub redirs: Vec<(RedirKind, Word)>,
-}
-
-#[derive(Debug, Default)]
-pub struct Pipeline {
-    pub cmds: Vec<Cmd>,
-    /// What it ends with: `&` (in the background), `|` (its output goes to Python, line by line)
-    /// or nothing.
-    pub ending: &'static str,
 }
 
 /// What a text ends in the middle of, for Tab.
@@ -86,6 +99,10 @@ pub enum Cursor {
     /// A string, a comment, or what follows a syntax error: nothing to complete.
     Nothing,
     Python,
+    /// `@name` in a command.
+    Name,
+    /// `$name`, which starts there. After it comes Python, or the rest of a word.
+    Command(usize),
     /// The word that starts at `start`, or could: the last of `words`, its command's up to there,
     /// without their quotes. Or the `file` of a redirection, which isn't one of the command's.
     Word {
@@ -105,8 +122,8 @@ pub fn translate(src: &str) -> Res<String> {
 }
 
 /// Parses the text of a shell block at run time.
-pub fn parse(text: &str) -> Res<Pipeline> {
-    Ok(Sc::new(text).shell(0, false)?.0)
+pub fn parse(text: &str) -> Res<Vec<Cmd>> {
+    Ok(Sc::new(text).shell(0, None)?.0)
 }
 
 /// What `text`, the input before the cursor, ends in the middle of.
@@ -118,37 +135,12 @@ pub fn cursor(text: &str) -> Cursor {
     cell.into_inner().unwrap_or(Cursor::Nothing)
 }
 
-/// The last word of a history entry that is one command (see `command`), as written, for Alt-.
-pub fn last_word(entry: &str) -> Option<&str> {
-    let (text, _) = command(entry.trim())?;
-    let src = format!("($({text}))"); // as a value: alone, a final `|` is an error
-    let sc = Sc::new(&src);
-    sc.py(0, false, &mut String::new()).ok()?;
+/// The last word of the last command in `code` (up to an error), as written, for Alt-.
+pub fn last_word(code: &str) -> Option<&str> {
+    let sc = Sc::new(code);
+    let _ = sc.py(0, false, &mut String::new());
     let (start, end) = sc.last.get();
-    text.get(start - 3..end - 3)
-}
-
-/// When `src` is one command, its shell text and where that starts: `$(` and `)` around anything,
-/// or a `$` and no space after it outside brackets and quotes (`$ls`, `$ls.splitlines()`).
-pub fn command(src: &str) -> Option<(&str, usize)> {
-    if let Some(text) = src.strip_prefix("$(").and_then(|s| s.strip_suffix(')')) {
-        return Some((text, 2));
-    }
-    let word = src
-        .strip_prefix('$')
-        .filter(|w| !w.is_empty() && !w.starts_with(['(', '{', '?']))?;
-    let (mut depth, mut quote) = (0, 0);
-    for c in word.bytes() {
-        match c {
-            _ if quote != 0 => quote = if c == quote { 0 } else { quote },
-            b'\'' | b'"' => quote = c,
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b' ' | b'\t' if depth == 0 => return None,
-            _ => {}
-        }
-    }
-    Some((word, 1))
+    (start < end).then(|| &code[start..end])
 }
 
 /// 1-based line and column of a byte position. The column counts characters, as Python's do.
@@ -162,29 +154,21 @@ pub fn line_col(src: &str, pos: usize) -> (usize, usize) {
     (line, col)
 }
 
-fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_' || c >= 0x80
+fn starts_name(c: char) -> bool {
+    c == '_' || is_xid_start(c)
 }
 
-fn is_ident(c: u8) -> bool {
-    is_ident_start(c) || c.is_ascii_digit()
+/// Whether it is a Python name, which is what a `$` or a `@` takes without brackets.
+pub fn is_name(text: &str) -> bool {
+    text.starts_with(starts_name) && text.chars().all(is_xid_continue)
 }
 
 /// Characters that end a shell word.
 fn is_term(c: u8) -> bool {
     matches!(
         c,
-        b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')'
+        b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' | b'`'
     )
-}
-
-/// Characters that end a `$word` written in Python code.
-fn ends_py_word(c: u8) -> bool {
-    is_term(c)
-        || matches!(
-            c,
-            b'[' | b']' | b'{' | b'}' | b',' | b':' | b'\'' | b'"' | b'#'
-        )
 }
 
 /// A Python string literal for `s`, on a single line.
@@ -207,8 +191,8 @@ fn py_str(s: &str) -> String {
 
 /// The Python call for a shell block. Newlines of the original text that are not already inside
 /// the slot expressions are added before the closing paren, so line numbers stay the same.
-fn sh_call(mode: u8, text: &str, slots: &[String]) -> String {
-    let mut o = format!("__prsh_sh__({mode}, {}", py_str(text));
+fn sh_call(sign: &str, text: &str, slots: &[String]) -> String {
+    let mut o = format!("__prsh_sh__(\"{sign}\", {}", py_str(text));
     let mut lines = text.matches('\n').count();
     for s in slots {
         o.push_str(", ");
@@ -272,7 +256,8 @@ impl<'a> Sc<'a> {
 
     /// The end of the name at `i`.
     fn name(&self, i: usize) -> usize {
-        self.find(i, |j| !is_ident(self.b[j]))
+        let len = self.s[i..].find(|c| !is_xid_continue(c));
+        len.map_or(self.b.len(), |len| i + len)
     }
 
     /// The end of the comment at `i`.
@@ -352,23 +337,19 @@ impl<'a> Sc<'a> {
                     copied = i;
                     stmt = false;
                 }
-                c if is_ident(c) => {
+                _ => {
                     let end = self.name_or_string(i)?;
                     lambdas += u32::from(depth == 0 && &self.s[i..end] == "lambda");
                     i = end;
-                    stmt = false;
-                }
-                _ => {
-                    i += 1;
                     stmt = false;
                 }
             }
         }
     }
 
-    /// Skips a name, or an f-string or t-string, and returns the position after it.
+    /// Skips a name, an f-string, a t-string or one character. Returns the position after it.
     fn name_or_string(&self, i: usize) -> Res<usize> {
-        let j = self.name(i);
+        let j = self.name(i).max(i + self.char_at(i).len());
         let is = |prefix: &&str| self.s[i..j].eq_ignore_ascii_case(prefix);
         let fstring =
             matches!(self.at(j), b'\'' | b'"') && ["f", "t", "fr", "rf", "tr", "rt"].iter().any(is);
@@ -414,7 +395,6 @@ impl<'a> Sc<'a> {
                 _ if format => j + 1,
                 b'\'' | b'"' => self.string(j, false)?,
                 b'#' => self.comment(j),
-                c if is_ident_start(c) => self.name_or_string(j)?,
                 c => {
                     match c {
                         b':' => format = depth == 0,
@@ -422,173 +402,129 @@ impl<'a> Sc<'a> {
                         b')' | b']' | b'}' => depth = depth.saturating_sub(1),
                         _ => {}
                     }
-                    j + 1
+                    self.name_or_string(j)?
                 }
             };
         }
         Ok(j)
     }
 
-    /// A `$` in Python code. Returns the position after the construct and its Python code.
+    /// A `$` in Python code or in a command. Returns the position after it and its Python code.
     fn dollar(&self, i: usize, stmt: bool) -> Res<(usize, String)> {
-        let status = self.at(i + 1) == b'?';
-        let d = i + 1 + usize::from(status); // after `$` or `$?`
-        let (pipeline, slots, text, end) = match self.at(d) {
-            b'(' => {
-                let (p, slots, text_end, after) = self.shell(d + 1, true)?;
-                (p, slots, &self.s[d + 1..text_end], after)
-            }
-            b'{' => return self.env(i),
-            _ => {
-                let end = self.find(d, |j| ends_py_word(self.b[j]) || self.method_call(j));
-                let command = self.word_command(d, end); // a `$` alone too, for Tab
-                if end == d {
-                    let sigil = &self.s[i..d];
-                    let msg = format!(
-                        "expected a command after {sigil} (use {sigil}(...) when it has spaces)"
-                    );
-                    return self.err(msg, i, false);
+        if self.at(i + 1) == b'{' {
+            return self.env(i, ['[', ']']);
+        }
+        let d = i + 1 + usize::from(SIGNS.contains(&self.at(i + 1)));
+        let sign = &self.s[i + 1..d];
+        // The command is a name, in brackets, or the rest of the line.
+        let (text, after, slots) = match self.at(d) {
+            c @ (b'(' | b' ') => {
+                let close = if c == b'(' { b')' } else { b'\n' };
+                let (cmds, slots, end) = self.shell(d + 1, Some(close))?;
+                if cmds.is_empty() {
+                    // Nothing, or only a comment: as an empty line.
+                    if stmt && sign.is_empty() && c == b' ' {
+                        return Ok((d, "pass".into()));
+                    }
+                    return self.err("empty command", d + 1, false);
                 }
-                let (p, slots) = command?;
-                (p, slots, &self.s[d..end], end)
+                (d + 1..end, end + usize::from(c == b'('), slots)
+            }
+            _ => {
+                let end = self.name(d);
+                self.note(end, || Cursor::Command(d));
+                if !is_name(&self.s[d..end]) {
+                    let msg = format!("expected a name, a ( or a space after ${sign}");
+                    return self.err(msg, d, false);
+                }
+                self.last.set((d, end));
+                (d..end, end, Vec::new())
             }
         };
-        // A statement on its own: nothing but spaces or a comment until the end of the statement.
-        let k = self.find(end, |j| !matches!(self.b[j], b' ' | b'\t'));
+        // Alone (then only spaces or a comment until the end of the statement), it gives Python
+        // nothing: its output goes to the terminal.
+        let k = self.find(after, |j| !matches!(self.b[j], b' ' | b'\t'));
         let alone = stmt && (self.eof(k) || matches!(self.b[k], b'\n' | b'#' | b';'));
-        let mode = match pipeline.ending {
-            "" if status => STATUS,
-            "" if alone => RUN,
-            "" => CAPTURE,
-            ending if status => {
-                let msg = format!("$? waits for the command: it can't end with {ending}");
-                return self.err(&msg, i, false);
-            }
-            "&" => BACKGROUND,
-            _ if alone => {
-                let msg = "nothing reads its lines: use them, as in `for line in $(cmd |):`";
-                return self.err(msg, i, false);
-            }
-            _ => STREAM,
+        let sign = match sign {
+            "" | "|" if alone => "",
+            "" => "$",
+            _ => sign,
         };
-        Ok((end, sh_call(mode, text, &slots)))
+        Ok((after, sh_call(sign, &self.s[text], &slots)))
     }
 
-    /// Parses the text of a `$word`, from `start` to `end`.
-    fn word_command(&self, start: usize, end: usize) -> Res<(Pipeline, Vec<String>)> {
-        let mut sc = Sc::new(&self.s[..end]); // from the start: positions stay the same
-        sc.cursor = self.cursor.filter(|_| self.eof(end));
-        let (p, slots, ..) = sc.shell(start, false)?;
-        Ok((p, slots))
-    }
-
-    /// `.name(` at `j`: a method call ends a `$word` (`$ls.splitlines()`), other dots belong
-    /// to it (`$./run.sh`, `$python3.15`).
-    fn method_call(&self, j: usize) -> bool {
-        self.at(j) == b'.' && self.at(self.name(j + 1)) == b'('
-    }
-
-    /// `${NAME}` (Python or shell level). Returns the position after `}` and the Python code.
-    fn env(&self, i: usize) -> Res<(usize, String)> {
-        let name = self.env_name(i)?;
-        Ok((
-            i + 3 + name.len(),
-            format!("__prsh_env__[{}]", py_str(name)),
-        ))
-    }
-
-    fn env_name(&self, i: usize) -> Res<&'a str> {
+    /// `${NAME}`. Returns the position after it and its Python code: `__prsh_env__` and the name,
+    /// between the brackets given.
+    fn env(&self, i: usize, [open, close]: [char; 2]) -> Res<(usize, String)> {
         let j = self.name(i + 2);
         let name = &self.s[i + 2..j];
-        let ok = !name.is_empty()
-            && (name.bytes().all(|c| c.is_ascii_digit()) || !name.as_bytes()[0].is_ascii_digit());
-        if self.at(j) != b'}' || !ok {
+        let number = !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()); // `${1}`
+        if self.at(j) != b'}' || !number && !is_name(name) {
             return self.err("expected ${NAME}", i, false);
         }
-        Ok(name)
+        Ok((j + 1, format!("__prsh_env__{open}\"{name}\"{close}")))
     }
 
     // ---------------------------------------------------------------- shell level
 
-    /// Parses a pipeline. With `paren`, stops at the unmatched `)`.
-    /// Returns the pipeline, the Python code of its slots, the end of its text and the position
-    /// after it (after the `)` when `paren`).
-    fn shell(&self, start: usize, paren: bool) -> Res<(Pipeline, Vec<String>, usize, usize)> {
-        let mut p = Pipeline::default();
+    /// Parses a pipeline, up to `end`: the `)` that closes its bracket, the `\n` that ends its
+    /// line, or `None`, the end of the text. Returns its commands, the Python code of its slots and
+    /// where it ends.
+    fn shell(&self, start: usize, end: Option<u8>) -> Res<(Vec<Cmd>, Vec<String>, usize)> {
+        let (mut cmds, mut slots) = (Vec::new(), Vec::new());
         let mut cmd = Cmd::default();
-        let mut slots = Vec::new();
         let mut i = start;
-        let (text_end, after) = loop {
-            i = self.skip_ws(i);
+        loop {
+            i = self.skip_ws(i, end);
             if self.eof(i) {
-                if p.ending.is_empty() {
-                    self.word(i, &cmd, false, &mut slots)?; // an empty one, for Tab
+                self.word(i, &cmd, false, &mut slots)?; // an empty one, for Tab
+                if end == Some(b')') {
+                    return self.err("missing ) to close (", start - 1, true);
                 }
-                if paren {
-                    return self.err("missing ) to close $(", start - 2, true);
-                }
-                break (i, i);
+                break;
             }
-            if p.ending == "&" && self.b[i] != b')' {
-                return self.err("& must be at the end of the command", i, false);
+            if Some(self.b[i]) == end {
+                break;
+            }
+            let rest = &self.s[i..];
+            if let Some((_, msg)) = UNSUPPORTED.iter().find(|(op, _)| rest.starts_with(op)) {
+                return self.err(*msg, i, false);
             }
             // Where a redirection starts, after its number (`2>`).
             let op = self.find(i, |j| !self.b[j].is_ascii_digit());
-            match self.b[i] {
-                b')' => break (i, i + 1),
-                b'|' => {
-                    if self.at(i + 1) == b'|' {
-                        return self.err(
-                            "|| is not supported: catch ShellError in Python instead",
-                            i,
-                            false,
-                        );
-                    }
-                    if cmd.words.is_empty() {
-                        return self.err("missing command before |", i, false);
-                    }
-                    p.cmds.push(std::mem::take(&mut cmd));
-                    i += 1;
+            if self.b[i] == b'|' {
+                if cmd.words.is_empty() {
+                    return self.err("missing command before |", i, false);
                 }
-                b';' => return self.err("; is not supported: use one $() per command", i, false),
-                b'&' if self.at(i + 1) == b'&' => {
-                    return self.err(
-                        "&& is not supported: use one $() per command, a failure stops the rest",
-                        i,
-                        false,
-                    );
-                }
-                b'&' => {
-                    p.ending = "&";
-                    i += 1;
-                }
-                b'(' => return self.err("unexpected ( (quote it)", i, false),
-                _ if matches!(self.at(op), b'<' | b'>') => {
-                    i = self.redirect(i, &mut cmd, &mut slots)?;
-                }
-                _ => {
-                    let word = self.word(i, &cmd, false, &mut slots)?;
-                    i = word.at.end;
-                    cmd.words.push(word);
-                }
+                cmds.push(std::mem::take(&mut cmd));
+                i = self.skip_ws(i + 1, None); // it goes on, on the next line too
+            } else if matches!(self.at(op), b'<' | b'>') {
+                i = self.redirect(i, end, &mut cmd, &mut slots)?;
+            } else {
+                let word = self.word(i, &cmd, false, &mut slots)?;
+                i = word.at.end;
+                cmd.words.push(word);
             }
-        };
-        if !cmd.words.is_empty() {
-            p.cmds.push(cmd);
-        } else if p.cmds.is_empty() && cmd.redirs.is_empty() {
-            return self.err("empty command", start, false);
-        } else if p.ending.is_empty() && cmd.redirs.is_empty() {
-            p.ending = "|"; // nothing after the last one
-        } else {
-            return self.err("missing command", text_end, false);
         }
-        Ok((p, slots, text_end, after))
+        if !cmd.words.is_empty() {
+            cmds.push(cmd);
+            return Ok((cmds, slots, i));
+        }
+        match (cmds.is_empty(), cmd.redirs.is_empty()) {
+            (true, true) => Ok((cmds, slots, i)),
+            (_, false) => self.err("missing command", i, false),
+            _ => {
+                let msg = "missing command after | (for its lines as they come, start it with $|)";
+                self.err(msg, i, self.eof(i))
+            }
+        }
     }
 
-    /// Skips spaces and comments.
-    fn skip_ws(&self, mut i: usize) -> usize {
+    /// Skips spaces and comments, and new lines unless one is the `end`.
+    fn skip_ws(&self, mut i: usize, end: Option<u8>) -> usize {
         loop {
             match self.at(i) {
+                b'\n' if end == Some(b'\n') => return i,
                 b' ' | b'\t' | b'\n' => i += 1,
                 b'\\' if self.at(i + 1) == b'\n' => i += 2,
                 b'#' => i = self.comment(i),
@@ -597,7 +533,13 @@ impl<'a> Sc<'a> {
         }
     }
 
-    fn redirect(&self, mut i: usize, cmd: &mut Cmd, slots: &mut Vec<String>) -> Res<usize> {
+    fn redirect(
+        &self,
+        mut i: usize,
+        end: Option<u8>,
+        cmd: &mut Cmd,
+        slots: &mut Vec<String>,
+    ) -> Res<usize> {
         i += usize::from(self.s[i..].starts_with("1>")); // `1>` is `>`
         let rest = &self.s[i..];
         let Some(&(op, kind)) = REDIRECTIONS.iter().find(|(op, _)| rest.starts_with(op)) else {
@@ -615,15 +557,19 @@ impl<'a> Sc<'a> {
                 (j, false, NO_DUP) // its word ends here: `2>&1x` isn't one
             }
             (_, b'&') => return self.err(NO_DUP, i, false),
-            _ => (self.skip_ws(j), true, "missing file name after redirection"),
+            _ => (
+                self.skip_ws(j, end),
+                true,
+                "missing file name after redirection",
+            ),
         };
         let word = self.word(start, cmd, file, slots)?;
         if word.parts.is_empty() == file {
             return self.err(missing, start, false);
         }
-        let end = word.at.end;
+        let after = word.at.end;
         cmd.redirs.push((kind, word));
-        Ok(end)
+        Ok(after)
     }
 
     /// Parses the word that starts at `start`: one of `cmd`, or the `file` of a redirection.
@@ -634,22 +580,16 @@ impl<'a> Sc<'a> {
         while !self.eof(i) && (open.is_some() || !is_term(self.b[i])) {
             let (next, quoted) = (self.at(i + 1), open.is_some());
             match self.b[i] {
-                // The forms with brackets show where they end: they work anywhere, also quoted.
-                // The others, only at the start of a word.
-                b'@' if next == b'(' || i == start && is_ident_start(next) => {
-                    i = self.slot(i, &mut parts, slots)?;
+                b'$' if !quoted && next == b'\'' => {
+                    return self.err("$'...' is not supported: write @('...')", i, false);
                 }
-                b'$' if matches!(next, b'(' | b'{') => i = self.sh_dollar(i, &mut parts, slots)?,
-                b'$' if i == start && next == b'?' => {
-                    return self.err("$? is only for Python code, as in `if $?(cmd):`", i, false);
-                }
-                b'$' if i == start && !self.eof(i + 1) && !is_term(next) => {
-                    // `$word`: a nested command
-                    let end = self.find(i + 1, |j| {
-                        is_term(self.b[j]) || matches!(self.b[j], b'\'' | b'"')
-                    });
-                    let (_, nested) = self.word_command(i + 1, end)?;
-                    slots.push(sh_call(CAPTURE, &self.s[i + 1..end], &nested));
+                c @ (b'$' | b'@') if self.takes(start, i) => {
+                    let (end, code) = match next {
+                        _ if c == b'@' => self.value(i)?,
+                        b'{' => self.env(i, ['(', ')'])?, // an error when it isn't set
+                        _ => self.dollar(i, false)?,
+                    };
+                    slots.push(code);
                     parts.push(Part::Slot(slots.len() - 1));
                     i = end;
                 }
@@ -711,38 +651,28 @@ impl<'a> Sc<'a> {
         text.unwrap_or_else(|| self.s[word.at.clone()].into())
     }
 
-    /// `$(...)` or `${NAME}` inside a shell word.
-    fn sh_dollar(&self, i: usize, parts: &mut Vec<Part>, slots: &mut Vec<String>) -> Res<usize> {
-        if self.at(i + 1) == b'{' {
-            let name = self.env_name(i)?;
-            parts.push(Part::Env(name.to_string()));
-            return Ok(i + 3 + name.len());
-        }
-        let (p, nested, text_end, after) = self.shell(i + 2, true)?;
-        if !p.ending.is_empty() {
-            let msg = format!("a command inside another can't end with {}", p.ending);
-            return self.err(&msg, i, false);
-        }
-        slots.push(sh_call(CAPTURE, &self.s[i + 2..text_end], &nested));
-        parts.push(Part::Slot(slots.len() - 1));
-        Ok(after)
+    /// Whether the `$` or `@` at `i`, in the word from `start`, takes what follows: a name or a
+    /// bracket. An address's `@` (`me@host`, `${USER}@host`) takes no name. Else it is text.
+    fn takes(&self, start: usize, i: usize) -> bool {
+        let next = self.at(i + 1);
+        let dollar = self.b[i] == b'$';
+        let before = &self.s[start..i];
+        let address = !dollar && before.ends_with(|c| is_xid_continue(c) || c == ')' || c == '}');
+        let name = self.s[i + 1..].starts_with(starts_name);
+        next == b'(' || dollar && next == b'{' || name && !address
     }
 
-    /// `@name` or `@(expr)`.
-    fn slot(&self, i: usize, parts: &mut Vec<Part>, slots: &mut Vec<String>) -> Res<usize> {
-        let end = if self.at(i + 1) == b'(' {
-            let mut code = String::from("(");
-            let close = self.py(i + 2, true, &mut code)?;
-            code.push(')');
-            slots.push(code);
-            close + 1
-        } else {
-            let j = self.name(i + 1);
-            slots.push(self.s[i + 1..j].to_string());
-            j
-        };
-        parts.push(Part::Slot(slots.len() - 1));
-        Ok(end)
+    /// `@name` or `@(expr)`. Returns the position after it and its Python code.
+    fn value(&self, i: usize) -> Res<(usize, String)> {
+        if self.at(i + 1) != b'(' {
+            let end = self.name(i + 1);
+            self.note(end, || Cursor::Name);
+            return Ok((end, self.s[i + 1..end].into()));
+        }
+        let mut code = String::from("(");
+        let close = self.py(i + 2, true, &mut code)?;
+        code.push(')');
+        Ok((close + 1, code))
     }
 }
 
@@ -762,36 +692,109 @@ mod tests {
         translate(s).unwrap()
     }
 
+    /// After a `$ `, the rest of the line is a command, which goes on after what can't end it.
     #[test]
-    fn whole_commands() {
-        for (src, text, start) in [
-            ("$(ls -l)", "ls -l", 2),
-            ("$()", "", 2),
-            ("$(a) + $(b)", "a) + $(b", 2),
-            ("$(for i in $()", "for i in $(", 2),
-            ("$ls", "ls", 1),
-            ("$ls.splitlines()", "ls.splitlines()", 1),
-            ("$ls.split(' ')[0]", "ls.split(' ')[0]", 1),
-            ("$ls.split(None, 1)", "ls.split(None, 1)", 1),
-            ("$ls.split(') ')", "ls.split(') ')", 1),
+    fn rest_of_the_line() {
+        for (src, code) in [
+            ("$ ls -l", r#"__prsh_sh__("", "ls -l")"#),
+            ("x = $ ls -l # c", r#"x = __prsh_sh__("$", "ls -l # c")"#),
+            ("x = $? ls -l", r#"x = __prsh_sh__("?", "ls -l")"#),
+            ("f = lambda: $ ls", r#"f = lambda: __prsh_sh__("$", "ls")"#),
+            ("if $? ls:", r#"if __prsh_sh__("?", "ls:")"#), // Python says that a `:` is missing
+            ("x = 1; $ ls -l", r#"x = 1; __prsh_sh__("", "ls -l")"#),
+            ("$ ls # c\ny", "__prsh_sh__(\"\", \"ls # c\")\ny"),
+            ("$? ls -l", r#"__prsh_sh__("?", "ls -l")"#),
+            ("$& a", r#"__prsh_sh__("&", "a")"#),
+            ("$ a |\nb\nc", "__prsh_sh__(\"\", \"a |\\nb\"\n)\nc"),
+            ("$ a | # c\nb\nc", "__prsh_sh__(\"\", \"a | # c\\nb\"\n)\nc"),
+            ("$ a \\\nb\nc", "__prsh_sh__(\"\", \"a \\\\\\nb\"\n)\nc"),
+            ("$ 'a\nb'\nc", "__prsh_sh__(\"\", \"'a\\nb'\"\n)\nc"),
+            (
+                "$ $(a\nb)\nc",
+                "__prsh_sh__(\"\", \"$(a\\nb)\", __prsh_sh__(\"$\", \"a\\nb\"\n))\nc",
+            ),
+            ("if a: $ b", r#"if a: __prsh_sh__("", "b")"#),
+            // Nothing to run.
+            ("$ ", "pass "),
+            ("$ # c\n$ \nif a: $ # c", "pass # c\npass \nif a: pass # c"),
         ] {
-            assert_eq!(command(src), Some((text, start)), "{src}");
+            assert_eq!(tr(src), code, "{src:?}");
         }
-        for src in [
-            "",
-            "ls",
-            "$x + ${y}",
-            "${HOME}",
-            "$",
-            "$ ls",
-            "$(ls",
-            " $(ls)",
-            "$?(ls)",
-            "$?ls",
-            "$ls.split(')') + x",
+        for (src, pos, incomplete) in [
+            ("$", 1, false),
+            ("$? # c", 3, false),
+            ("x = $ # c", 6, false),
+            ("print($ ls)", 10, false),
+            ("x = $", 5, false),
+            ("$ a; $ b", 3, false),
+            ("$ ls >\nx = 3", 6, false),
+            ("$ ls |", 6, true),
+            ("$ ls | # c", 10, true),
+            ("$ ls | &", 7, false),
+            ("$ | a", 2, false),
+            ("$ a & b", 4, false),
+            ("$ a &", 4, false),
+            ("$ 'a", 2, true),
+            ("$ a \\", 4, true),
         ] {
-            assert_eq!(command(src), None, "{src}");
+            let e = translate(src).unwrap_err();
+            assert_eq!((e.pos, e.incomplete), (pos, incomplete), "{src:?}");
         }
+    }
+
+    /// A name ends at the first character that can't be in one, whatever it is.
+    #[test]
+    fn names() {
+        for (src, code) in [
+            ("$ls", r#"__prsh_sh__("", "ls")"#),
+            ("for i in $ls:", r#"for i in __prsh_sh__("$", "ls"):"#),
+            ("$ls.split()", r#"__prsh_sh__("$", "ls").split()"#),
+            ("$pwd+'a'", r#"__prsh_sh__("$", "pwd")+'a'"#),
+            ("$pwd/x", r#"__prsh_sh__("$", "pwd")/x"#),
+            (
+                "[$pwd, $ls]",
+                r#"[__prsh_sh__("$", "pwd"), __prsh_sh__("$", "ls")]"#,
+            ),
+            ("$wl-paste", r#"__prsh_sh__("$", "wl")-paste"#),
+            ("$ls -l", r#"__prsh_sh__("$", "ls") -l"#),
+            (
+                "$?ls and $?é",
+                r#"__prsh_sh__("?", "ls") and __prsh_sh__("?", "é")"#,
+            ),
+            // In a command, also inside a word or `"..."`.
+            ("$ a @b.c", r#"__prsh_sh__("", "a @b.c", b)"#),
+            (
+                "$ a x/@b --c=@d",
+                r#"__prsh_sh__("", "a x/@b --c=@d", b, d)"#,
+            ),
+            ("$ a \"b @c\"", r#"__prsh_sh__("", "a \"b @c\"", c)"#),
+            (
+                "$ a x$b.c \"$d\"",
+                r#"__prsh_sh__("", "a x$b.c \"$d\"", __prsh_sh__("$", "b"), __prsh_sh__("$", "d"))"#,
+            ),
+            ("$ a @(b)_c", r#"__prsh_sh__("", "a @(b)_c", (b))"#),
+            (
+                "$ a $b-@c",
+                r#"__prsh_sh__("", "a $b-@c", __prsh_sh__("$", "b"), c)"#,
+            ),
+        ] {
+            assert_eq!(tr(src), code, "{src:?}");
+        }
+        // An address, a `$` or `@` before anything else, `'...'` and a `\` are text.
+        for text in [
+            "me@b me1@b me_@b é@b \"me@b\"",
+            "a@ @ @{u} HEAD@{1} @@ @/x @5 -@ \"@\"",
+            "$ a$ \"a$\" $% \"$/\" $? a$?b $@ $$ $5 \"$5\"",
+            "'@b $b @(b) $(b) ${B}'",
+            r#"\@b \$b \@\(b\) "\@b \$b""#,
+        ] {
+            let code = tr(&format!("$ a {text}"));
+            assert!(code.ends_with("\")"), "{code}");
+        }
+        assert_eq!(
+            tr("$ a ${B}@c @(b)@c"),
+            r#"__prsh_sh__("", "a ${B}@c @(b)@c", __prsh_env__("B"), (b))"#
+        );
     }
 
     #[test]
@@ -828,107 +831,122 @@ mod tests {
             r#"f"\{"$a"}""#,
             r"rf'\{{'",
         ] {
-            let expected = format!(r#"y = {s} + __prsh_sh__(1, "x")"#);
-            assert_eq!(tr(&format!("y = {s} + $x")), expected);
+            let expected = format!(r#"y = {s} + __prsh_sh__("$", "x")"#);
+            assert_eq!(tr(&format!("y = {s} + $(x)")), expected);
         }
     }
 
     #[test]
     fn statement_or_value() {
-        assert_eq!(tr("$(ls -l)"), r#"__prsh_sh__(0, "ls -l")"#);
+        assert_eq!(tr("$(ls -l)"), r#"__prsh_sh__("", "ls -l")"#);
         assert_eq!(
-            tr("$htop  # comment"),
-            r#"__prsh_sh__(0, "htop")  # comment"#
+            tr("$(htop)  # comment"),
+            r#"__prsh_sh__("", "htop")  # comment"#
         );
-        assert_eq!(tr("x = $(ls)"), r#"x = __prsh_sh__(1, "ls")"#);
-        assert_eq!(tr("$(a\t\"\u{1}\")"), r#"__prsh_sh__(0, "a\t\"\x01\"")"#);
-        assert_eq!(tr("if a: $make"), r#"if a: __prsh_sh__(0, "make")"#);
+        assert_eq!(tr("x = $(ls)"), r#"x = __prsh_sh__("$", "ls")"#);
+        assert_eq!(tr("$(a\t\"\u{1}\")"), r#"__prsh_sh__("", "a\t\"\x01\"")"#);
+        assert_eq!(tr("if a: $make"), r#"if a: __prsh_sh__("", "make")"#);
         // A lambda's `:` doesn't start a block: its body is a value.
-        assert_eq!(tr("f = lambda: $ls"), r#"f = lambda: __prsh_sh__(1, "ls")"#);
         assert_eq!(
-            tr("g = lambda x=d[1:2]: $ls"),
-            r#"g = lambda x=d[1:2]: __prsh_sh__(1, "ls")"#
+            tr("f = lambda: $(ls)"),
+            r#"f = lambda: __prsh_sh__("$", "ls")"#
+        );
+        assert_eq!(
+            tr("g = lambda x=d[1:2]: $(ls)"),
+            r#"g = lambda x=d[1:2]: __prsh_sh__("$", "ls")"#
         );
         assert_eq!(
             tr("if lambda: 0: $make"),
-            r#"if lambda: 0: __prsh_sh__(0, "make")"#
+            r#"if lambda: 0: __prsh_sh__("", "make")"#
         );
         assert_eq!(
-            tr("$make; $(./run)"),
-            r#"__prsh_sh__(0, "make"); __prsh_sh__(0, "./run")"#
+            tr("$(make); $(./run)"),
+            r#"__prsh_sh__("", "make"); __prsh_sh__("", "./run")"#
         );
         assert_eq!(
-            tr("y = [$a, $b]"),
-            r#"y = [__prsh_sh__(1, "a"), __prsh_sh__(1, "b")]"#
+            tr("y = [$(a), $(b)]"),
+            r#"y = [__prsh_sh__("$", "a"), __prsh_sh__("$", "b")]"#
         );
-        assert_eq!(tr("print($date)"), r#"print(__prsh_sh__(1, "date"))"#);
+        assert_eq!(tr("print($(date))"), r#"print(__prsh_sh__("$", "date"))"#);
         // Alone on its line, but in a bracket.
-        assert_eq!(tr("x = (\n$ls\n)"), "x = (\n__prsh_sh__(1, \"ls\")\n)");
         assert_eq!(
-            tr("$ls.splitlines()"),
-            r#"__prsh_sh__(1, "ls").splitlines()"#
+            tr("x = (\n$(ls)\n)"),
+            "x = (\n__prsh_sh__(\"$\", \"ls\")\n)"
         );
-        assert_eq!(tr("$./run.sh"), r#"__prsh_sh__(0, "./run.sh")"#);
-        assert_eq!(tr("$a.out.strip()"), r#"__prsh_sh__(1, "a.out").strip()"#);
-        assert_eq!(tr("$(sleep 5 &)"), r#"__prsh_sh__(2, "sleep 5 &")"#);
-        assert_eq!(tr("j = $(sleep 5 &)"), r#"j = __prsh_sh__(2, "sleep 5 &")"#);
-        assert_eq!(parse("sleep 5 &  # why\n").unwrap().ending, "&");
+        assert_eq!(
+            tr("$(ls).splitlines()"),
+            r#"__prsh_sh__("$", "ls").splitlines()"#
+        );
+        // After `$` or its sign: a name, a bracket or a space.
+        for (dollar, after) in [
+            ("$", "7z ./run ~/run /run \"run\" -l @run \n $"),
+            ("$?", "./run"),
+            ("$|", ". |"),
+        ] {
+            for after in after.split(' ') {
+                let msg = translate(&format!("{dollar}{after}")).unwrap_err().msg;
+                let expected = format!("expected a name, a ( or a space after {dollar}");
+                assert_eq!(msg, expected, "{dollar}{after}");
+            }
+        }
     }
 
+    /// Every sign takes a command in the same three ways (a name, brackets, the rest of the line)
+    /// and says what Python gets from it. `$` and `$|` alone on their line give it nothing.
     #[test]
-    fn success_as_a_bool() {
-        // `$?` gives mode 3, as a statement or a value.
-        assert_eq!(tr("$?(rm f)"), r#"__prsh_sh__(3, "rm f")"#);
-        assert_eq!(
-            tr("if $?(grep -q x @f):"),
-            r#"if __prsh_sh__(3, "grep -q x @f", f):"#
-        );
-        assert_eq!(tr("ok = $?true"), r#"ok = __prsh_sh__(3, "true")"#);
-        assert_eq!(tr("$?make.real"), r#"__prsh_sh__(3, "make.real")"#);
-        // Inside a command, it's an error: bash's `$?` (the last status) has no meaning there.
-        assert_eq!(
-            tr("$(echo 'a$?' a$?b)"),
-            r#"__prsh_sh__(0, "echo 'a$?' a$?b")"#
-        );
+    fn signs() {
+        for (sign, value, alone) in [
+            ("", "$", ""),
+            ("*", "*", "*"),
+            ("?", "?", "?"),
+            ("!", "!", "!"),
+            ("|", "|", ""),
+            ("&", "&", "&"),
+        ] {
+            let call = |sign, text| format!("__prsh_sh__(\"{sign}\", \"{text}\")");
+            for (cmd, text) in [("ls", "ls"), ("(ls -l)", "ls -l"), (" ls -l", "ls -l")] {
+                let src = format!("${sign}{cmd}");
+                assert_eq!(
+                    tr(&format!("x = {src}")),
+                    format!("x = {}", call(value, text))
+                );
+                assert_eq!(tr(&src), call(alone, text), "{src}");
+            }
+            let src = format!("if a: [${sign}ls, ${sign}(a | b)][0]");
+            let (ls, ab) = (call(value, "ls"), call(value, "a | b"));
+            assert_eq!(tr(&src), format!("if a: [{ls}, {ab}][0]"));
+            for wrong in [
+                "", " ", "()", "(ls |)", "(ls", "{A", "(| ls)", "(> f)", "(ls &)", "$ls", "@ls",
+            ] {
+                let src = format!("x = ${sign}{wrong}");
+                assert!(translate(&src).is_err(), "{src}");
+            }
+        }
+        for src in ["$?{HOME}", "$**ls", "$?!ls", "$?*(ls)"] {
+            assert!(translate(src).is_err(), "{src}");
+        }
+        // In a command they are only text, or its own `|` and `&`: a sign goes in `@(...)`.
+        for text in ["a$*b $? $! $!x", "\"$|ls $&x\"", "grep foo$|wc"] {
+            let code = tr(&format!("$ a {text}"));
+            assert!(code.ends_with("\")"), "{code}");
+        }
+        assert_eq!(parse("grep foo$|wc").unwrap().len(), 2);
         for src in [
-            "$?(sleep 5 &)",
-            "$?",
-            "$? ls",
-            "$?{HOME}",
-            "$?()",
-            "$(echo $?)",
             "$(a $?(b))",
+            "$(a $*(b))",
+            "$(a $!(b))",
+            "$(a $|(b))",
+            "$(a $&(b))",
         ] {
             assert!(translate(src).is_err(), "{src}");
         }
-    }
-
-    #[test]
-    fn streams() {
-        // A trailing `|` gives mode 4: its lines go to Python as they come.
         assert_eq!(
-            tr("for l in $(ls |):"),
-            r#"for l in __prsh_sh__(4, "ls |"):"#
+            tr("$ rm @($*ls)"),
+            r#"__prsh_sh__("", "rm @($*ls)", (__prsh_sh__("*", "ls")))"#
         );
-        assert_eq!(tr("x = $(a | b | )"), r#"x = __prsh_sh__(4, "a | b | ")"#);
-        let p = parse("ls | grep x |  # why\n").unwrap();
-        assert!(p.ending == "|" && p.cmds.len() == 2);
-        assert_eq!(parse("ls | grep x").unwrap().ending, "");
-        // Nothing would read it alone on its line, `$?` and `&` wait for it or don't, and a command
-        // inside another gives a str.
-        for src in [
-            "$(ls |)",
-            "$(ls |)  # c",
-            "$(ls |); x = 1",
-            "$?(ls |)",
-            "x = $(echo $(ls |))",
-            "x = $(ls | &)",
-            "x = $(ls & |)",
-            "x = $(|)",
-            "x = $(ls | > f)",
-        ] {
-            assert!(translate(src).is_err(), "{src}");
-        }
+        // Python's own operators.
+        assert_eq!(tr("a|$ls|b"), r#"a|__prsh_sh__("$", "ls")|b"#);
+        assert_eq!(tr("2*$*ls"), r#"2*__prsh_sh__("*", "ls")"#);
     }
 
     #[test]
@@ -943,9 +961,6 @@ mod tests {
     #[test]
     fn cursors() {
         let words: [(&str, &str, &[&str]); _] = [
-            ("$ht", "ht", &["ht"]),
-            ("$", "", &[""]),
-            ("if $?gi", "gi", &["gi"]),
             ("x = $(gi", "gi", &["gi"]),
             ("if $?(gi", "gi", &["gi"]),
             ("$(git sta", "sta", &["git", "sta"]),
@@ -955,9 +970,14 @@ mod tests {
             ("$(ls | gr", "gr", &["gr"]),
             ("$(ls | grep -", "-", &["grep", "-"]),
             ("$(ls $(which l", "l", &["which", "l"]),
-            ("$(ls $whi", "whi", &["whi"]),
+            ("$ git sta", "sta", &["git", "sta"]),
+            ("$? git\n$ sta", "sta", &["sta"]),
+            ("$ ls |\n gr", "gr", &["gr"]),
+            ("$ ", "", &[""]),
             ("$(a $(b c) d", "d", &["a", "$(b c)", "d"]),
-            ("$(ls @na", "@na", &["ls", "@na"]),
+            ("$*(git sta", "sta", &["git", "sta"]),
+            ("$! git sta", "sta", &["git", "sta"]),
+            ("$ ./r", "./r", &["./r"]),
             ("$(ls @(f(1)) sr", "sr", &["ls", "@(f(1))", "sr"]),
             ("$(ls @(x)y", "@(x)y", &["ls", "@(x)y"]),
             // A comment ends with its line. A `#` in a word starts none.
@@ -1002,6 +1022,21 @@ mod tests {
         ] {
             assert_eq!(cursor(text), Cursor::Python, "{text}");
         }
+        for text in ["$(ls @na", "$ ls a/@na", "$ ls \"by @na"] {
+            assert_eq!(cursor(text), Cursor::Name, "{text}");
+        }
+        for (text, start) in [
+            ("$ht", 1),
+            ("$", 1),
+            ("if x: $gi", 7),
+            ("x = $gi", 5),
+            ("$?gi", 2),
+            ("$*", 2),
+            ("$(ls $wh", 6),
+            ("$ ls x/\"$wh", 9),
+        ] {
+            assert_eq!(cursor(text), Cursor::Command(start), "{text}");
+        }
         // A string, a comment, after an error, and where only an operator can follow.
         for text in [
             "'$(ls",
@@ -1012,7 +1047,6 @@ mod tests {
             "$(git # sta",
             "$(ls; l",
             "$(ls && l",
-            "$?{HO",
             "$(ls ${HO",
             "$(ls 2>&1",
             "$(sleep 5 &",
@@ -1026,33 +1060,29 @@ mod tests {
     fn last_words() {
         let cases = [
             ("$(ls -la /etc)", Some("/etc")),
+            ("$ ls -la /etc # c", Some("/etc")),
             ("$ls", Some("ls")),
-            ("$(ls)", Some("ls")),
-            ("  $(ls -la)  ", Some("-la")),
-            ("$(cat 'my notes.txt')", Some("'my notes.txt'")),
-            ("$(cp a my\\ file)", Some("my\\ file")),
-            ("$(cat a\\ )", Some("a\\ ")),
-            ("$(ls @(names))", Some("@(names)")),
-            ("$(echo $(date))", Some("$(date)")),
-            ("$(cat a | grep b)", Some("b")),
-            ("$(ls); $(echo hi)", Some("hi")),
-            ("$(sleep 5 &)", Some("5")),
-            ("$(tail -f log |)", Some("log")),
-            ("$(ls > out.txt)", Some("out.txt")),
-            ("$(make all 2>&1)", Some("all")),
-            ("$(make all 2>&1 | cat 2>&1 &)", Some("cat")),
-            ("$(ls\n  -la)", Some("-la")),
-            ("$(ls -la # all\n)", Some("-la")),
+            ("x = $*ls[0]", Some("ls")),
+            ("$ cat 'my notes.txt'", Some("'my notes.txt'")),
+            ("$ cp a my\\ file", Some("my\\ file")),
+            ("$ cat a\\ ", Some("a\\ ")),
+            ("$ ls @(names)", Some("@(names)")),
+            ("$ echo $(date)", Some("$(date)")),
+            ("$ cat a | grep b", Some("b")),
+            ("$ ls\n$ echo hi", Some("hi")),
+            ("$& sleep 5", Some("5")),
+            ("$ ls > out.txt", Some("out.txt")),
+            ("$ make all 2>&1", Some("all")),
+            ("$ ls \\\n  -la", Some("-la")),
+            ("x = $(ls -la).split('a')", Some("-la")),
+            ("for f in $|(ls):\n    print(f)", Some("ls")),
+            ("x = $| tail -f log", Some("log")),
+            ("$ ls -l; pwd", Some("-l")), // up to the error
             ("$()", None),
-            ("$( & )", None),
             ("x = 1", None),
-            ("x = $(ls -la)", None),
-            ("$ls.splitlines()", None),
-            ("$(ls) + 'a'", None),
-            ("for f in $(ls |):\n    print(f)", None),
         ];
-        for (entry, word) in cases {
-            assert_eq!(last_word(entry), word, "{entry:?}");
+        for (code, word) in cases {
+            assert_eq!(last_word(code), word, "{code:?}");
         }
     }
 
@@ -1060,24 +1090,23 @@ mod tests {
     fn slots_and_nesting() {
         assert_eq!(
             tr("$(rm @f @(g(1)))"),
-            r#"__prsh_sh__(0, "rm @f @(g(1))", f, (g(1)))"#
+            r#"__prsh_sh__("", "rm @f @(g(1))", f, (g(1)))"#
         );
         assert_eq!(
             tr("$(vim $(which prsh))"),
-            r#"__prsh_sh__(0, "vim $(which prsh)", __prsh_sh__(1, "which prsh"))"#
+            r#"__prsh_sh__("", "vim $(which prsh)", __prsh_sh__("$", "which prsh"))"#
         );
         assert_eq!(
             tr("$(ls @($(cat f).split()))"),
-            r#"__prsh_sh__(0, "ls @($(cat f).split())", (__prsh_sh__(1, "cat f").split()))"#
+            r#"__prsh_sh__("", "ls @($(cat f).split())", (__prsh_sh__("$", "cat f").split()))"#
         );
         assert_eq!(
             tr("$(echo \"@(')')\")"),
-            r#"__prsh_sh__(0, "echo \"@(')')\"", (')'))"#
+            r#"__prsh_sh__("", "echo \"@(')')\"", (')'))"#
         );
-        // Inside a word, only the forms with brackets.
         assert_eq!(
-            tr("$(cp a@(x)b$(c)d${E} me@x '@(y)' $f$g)"),
-            r#"__prsh_sh__(0, "cp a@(x)b$(c)d${E} me@x '@(y)' $f$g", (x), __prsh_sh__(1, "c"), __prsh_sh__(1, "f$g"))"#
+            tr("$(cp a@(x)b$(c)d${E} me@x '@(y)')"),
+            r#"__prsh_sh__("", "cp a@(x)b$(c)d${E} me@x '@(y)'", (x), __prsh_sh__("$", "c"), __prsh_env__("E"))"#
         );
     }
 
@@ -1096,15 +1125,13 @@ mod tests {
 
     #[test]
     fn errors() {
-        // Where in the source, also in a `$word`, and whether the input only ends too early.
+        // Where in the source, and whether the input only ends too early.
         for (src, pos, incomplete) in [
             ("$(ls; pwd)", 4, false),
             ("$(make && run)", 7, false),
             ("$(a || b)", 4, false),
-            ("$ ls", 0, false),
-            ("x = $$?", 5, false),
-            ("$(echo $$?)", 8, false),
-            ("x = $(ls", 4, true),
+            ("x = $(ls", 5, true),
+            ("x = $?(ls", 6, true),
             ("$(echo 'x)", 7, true),
             ("$(echo \"x)", 7, true),
             ("$(echo x\\", 8, true),
@@ -1112,10 +1139,10 @@ mod tests {
             ("$(ls 2>&1x)", 9, false),
             ("$(ls > # x\n)", 11, false),
             ("$()", 2, false),
-            ("$( & )", 2, false),
+            ("$(sleep 5 &)", 10, false),
             ("$(> f)", 5, false),
             ("$(ls | > f)", 10, false),
-            ("x = $(ls | &)", 12, false),
+            ("x = $(ls | )", 11, false),
             ("x = '''", 4, true),
         ] {
             let e = translate(src).unwrap_err();
@@ -1138,22 +1165,23 @@ mod tests {
     #[test]
     fn pipeline_structure() {
         let p = parse("ls ~/*.rs | grep -v x > out 2>&1").unwrap();
-        assert_eq!(p.cmds.len(), 2);
-        let word = &p.cmds[0].words[1];
+        assert_eq!(p.len(), 2);
+        let word = &p[0].words[1];
         assert_eq!(word.parts, [Part::Lit("~/*.rs".into(), false)]);
-        assert_eq!(p.cmds[1].redirs.len(), 2);
-        assert_eq!(p.cmds[1].redirs[1].0, RedirKind::ErrToOut);
+        assert_eq!(p[1].redirs.len(), 2);
+        assert_eq!(p[1].redirs[1].0, RedirKind::ErrToOut);
         let p = parse("echo \"a ${HOME} @(x) @y\" 'b' c\\ d nix#x # comment").unwrap();
-        let w = &p.cmds[0].words;
+        let w = &p[0].words;
         assert_eq!(w.len(), 5);
         assert_eq!(
             w[1].parts,
             [
                 Part::Lit("a ".into(), true),
-                Part::Env("HOME".into()),
-                Part::Lit(" ".into(), true),
                 Part::Slot(0),
-                Part::Lit(" @y".into(), true) // in quotes, only `@(...)` inserts
+                Part::Lit(" ".into(), true),
+                Part::Slot(1),
+                Part::Lit(" ".into(), true),
+                Part::Slot(2),
             ]
         );
         assert_eq!(
@@ -1167,14 +1195,14 @@ mod tests {
         assert_eq!(w[4].parts, [Part::Lit("nix#x".into(), false)]);
         let p = parse("a${B}c@(x)\"d${E}\"").unwrap();
         assert_eq!(
-            p.cmds[0].words[0].parts,
+            p[0].words[0].parts,
             [
                 Part::Lit("a".into(), false),
-                Part::Env("B".into()),
-                Part::Lit("c".into(), false),
                 Part::Slot(0),
+                Part::Lit("c".into(), false),
+                Part::Slot(1),
                 Part::Lit("d".into(), true),
-                Part::Env("E".into())
+                Part::Slot(2),
             ]
         );
     }
@@ -1187,10 +1215,10 @@ mod tests {
     fn every_short_text() {
         let pieces = [
             "", "$", "(", ")", "{", "}", "@", "'", "\"", "\\", "\n", " ", "#", "|", "&", ">", "2",
-            "f", "é",
+            "f", "é", "\0",
         ];
         let check = |text: &str| {
-            for (before, after) in [("", ""), ("$(", ")"), ("f\"{", "}\"")] {
+            for (before, after) in [("", ""), ("$(", ")"), ("$ ", "\nx"), ("f\"{", "}\"")] {
                 let src = &format!("{before}{text}{after}");
                 let lines = |s: &str| s.matches('\n').count();
                 let ok = match std::panic::catch_unwind(|| translate(src)).expect(src) {
@@ -1199,23 +1227,30 @@ mod tests {
                 };
                 assert!(ok, "{src:?}");
             }
-            let src = &format!("$({text})");
-            std::panic::catch_unwind(|| last_word(src).map(str::len)).expect(src);
-            if let Ok((first, slots, end, _)) = Sc::new(src).shell(2, true) {
+            // The same command with brackets and without, when nothing in it ends either.
+            let commands = [("(", ")"), (" ", "\n")].map(|(before, after)| {
+                let src = &format!("${before}{text}{after}");
+                std::panic::catch_unwind(|| last_word(src).map(str::len)).expect(src);
+                let sc = Sc::new(src);
+                let (first, slots, end) = sc.shell(2, after.bytes().next()).ok()?;
                 let again = format!("  {}", &src[2..end]); // each word in the same place
                 let again = format!("{:?}", parse(&again).expect(src));
                 assert_eq!(again, format!("{first:?}"), "{src:?}");
                 assert_eq!(again.matches("Slot(").count(), slots.len(), "{src:?}");
+                (end + 1 == src.len()).then_some(again)
+            });
+            if let [Some(brackets), Some(line)] = commands {
+                assert_eq!(brackets, line, "{text:?}");
             }
-            for typed in [text.to_string(), format!("$({text}")] {
+            for typed in [text.to_string(), format!("$({text}"), format!("$ {text}")] {
                 let at = std::panic::catch_unwind(|| cursor(&typed)).expect(&typed);
-                // Not for a `$`: it is text in a command, but `$z` is a command.
+                // Not for a `$` or a `@`: alone it is text, and with a name a value.
                 if let Cursor::Word {
                     start,
                     mut words,
                     file,
                 } = at
-                    && typed[start..] != *"$"
+                    && !typed.ends_with(['$', '@'])
                 {
                     words.last_mut().unwrap().push('z');
                     let more = cursor(&format!("{typed}z"));

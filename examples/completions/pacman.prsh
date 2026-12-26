@@ -20,7 +20,7 @@ LONG = {"--sync": "S", "--remove": "R", "--query": "Q", "--upgrade": "U", "--dat
 
 def lines(*command):
     try:
-        return $(@command).splitlines()
+        return $*(@command)
     except ShellError:
         return []
 

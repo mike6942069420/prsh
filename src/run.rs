@@ -1,19 +1,20 @@
 //! Runtime of shell blocks: `__prsh_sh__`, `__prsh_env__`, builtins and job control.
 
-use crate::syntax::{
-    self, BACKGROUND, CAPTURE, Part, REDIRECTIONS, RUN, RedirKind, STATUS, STREAM, Word,
-};
+use crate::syntax::{self, Part, REDIRECTIONS, RedirKind, Word};
 use crate::why;
+use libc::{SIGCHLD, SIGCONT, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH};
 use pyo3::exceptions::{
     PyAttributeError, PyKeyboardInterrupt, PySyntaxError, PySystemExit, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyString, PyTuple};
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-use std::io::{self, BufRead, BufReader, PipeReader, Seek, Write};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Seek, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 pyo3::create_exception!(builtins, ShellError, pyo3::exceptions::PyException);
 
@@ -30,10 +32,12 @@ pub static ARGV: OnceLock<Vec<OsString>> = OnceLock::new();
 /// `-x`: each command is printed to stderr before it runs.
 pub static TRACE: AtomicBool = AtomicBool::new(false);
 
-/// Set while Tab runs a completion file. Its commands then leave the terminal to the line editor:
-/// no process group of their own and no terminal modes restored (the editor's raw mode stays), no
-/// input from it, no error messages or `-x` lines on it.
-pub static COMPLETING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Set while Tab runs a completion file. Its commands then leave the terminal to the line
+    /// editor: no process group of their own and no terminal modes restored (the editor's raw mode
+    /// stays), no input from it, no error messages or `-x` lines on it.
+    pub static COMPLETING: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Set when the shell is interactive and owns the terminal: enables job control.
 static TERM: OnceLock<Term> = OnceLock::new();
@@ -41,6 +45,8 @@ static TERM: OnceLock<Term> = OnceLock::new();
 pub const STDIN: i32 = libc::STDIN_FILENO;
 
 struct Term {
+    /// A copy of stdin, for a command whose own stdin is a file.
+    fd: i32,
     pgid: i32,
     /// The process group that had it before.
     before: i32,
@@ -64,10 +70,15 @@ struct Job {
     /// The terminal, with job control.
     term: Option<&'static Term>,
     pgid: i32,
-    /// Each process leads a session of its own, without a terminal: a stream at the prompt.
+    /// Each process leads a session of its own, without a terminal: a stream at the prompt, and a
+    /// background job elsewhere.
     sessions: bool,
+    /// `terminate` has told it to end.
+    told: bool,
     text: String,
     children: Vec<Child>,
+    /// Where the commands of `$!` write their errors, while they start.
+    errors: Option<PipeWriter>,
 }
 
 impl Job {
@@ -118,32 +129,40 @@ impl Job {
         self.children.last().map_or(0, |c| c.pid)
     }
 
-    /// SIGTERM, and SIGCONT in case it's stopped, to its processes that haven't ended (a pid
-    /// whose status isn't collected yet is still its process's). Under job control, to their
-    /// process group, so also to what they started, as Ctrl-C would.
-    fn terminate(&self) {
-        let left = self.children.iter().filter(|c| c.status.is_none());
-        let mut targets: Vec<i32> = left
-            .map(|c| if self.sessions { -c.pid } else { c.pid })
-            .collect();
-        if self.pgid > 0 && !targets.is_empty() {
-            targets = vec![-self.pgid];
-        }
-        for t in targets {
-            unsafe {
-                libc::kill(t, libc::SIGTERM);
-                libc::kill(t, libc::SIGCONT);
-            }
-        }
+    /// For `kill`: its processes that haven't ended (a pid whose status isn't collected yet is
+    /// still its process's), with what they started.
+    fn targets(&self) -> BTreeSet<i32> {
+        let running = self.children.iter().filter(|c| c.status.is_none());
+        running.map(|c| target(c.pid)).collect()
+    }
+
+    /// Tells it to end.
+    fn terminate(&mut self) {
+        self.told = true;
+        self.targets().into_iter().for_each(terminate);
     }
 }
 
-/// A job, shared by the table and the Python value of `$(cmd &)`.
+/// For `kill`: the process group of a process, or only the process if that is also the group of
+/// prsh, or of what started it (-1 is an error, 0 and 1 have another meaning for `kill`).
+fn target(pid: i32) -> i32 {
+    let group = unsafe { libc::getpgid(pid) };
+    let others = unsafe { [-1, 0, 1, libc::getpgrp(), libc::getpgid(libc::getppid())] };
+    if others.contains(&group) { pid } else { -group }
+}
+
+/// SIGTERM, and SIGCONT in case it's stopped.
+fn terminate(target: i32) {
+    for signal in [libc::SIGTERM, SIGCONT] {
+        unsafe { libc::kill(target, signal) };
+    }
+}
+
+/// A job, shared by the table and the Python value of `$&`.
 type Shared = Arc<Mutex<Job>>;
 
-/// The pipelines that didn't finish in the foreground: in the background, or stopped by Ctrl-Z.
-/// Those without a number (scripts, completion files) are only kept to be collected once they
-/// end, so they don't stay as zombies.
+/// The pipelines that run, to be collected once they have ended, so they don't stay as zombies.
+/// Those in the background, or stopped by Ctrl-Z, have a number with job control.
 static JOBS: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -153,33 +172,138 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Collects the statuses of the jobs' processes that ended, without waiting. Only their pids:
 /// waiting for any child could take the status another thread, or Python's `subprocess`, is
 /// waiting for. A finished job is then dropped, a numbered one once `report` (the prompt, `jobs`)
-/// has said how it ended. The value of `$(cmd &)` holds its job, statuses included.
+/// has said how it ended. The value of `$&` holds its job, statuses included.
 pub fn reap_jobs(report: bool) {
     lock(&JOBS).retain(|shared| {
         let mut job = lock(shared);
         let done = job.poll();
         if done && report && job.id > 0 {
             let how = job.failure().map_or("done".into(), |(_, how, _)| how);
-            println!("[{}] {how}  {}", job.id, job.text);
+            // Not `println!`, which panics once the terminal is gone.
+            let _ = writeln!(io::stdout(), "[{}] {how}  {}", job.id, job.text);
         }
         !done || (job.id > 0 && !report)
     });
 }
 
-/// Puts a job in the table, with a number if it has none and the shell has job control.
-fn add_job(shared: Shared) -> usize {
-    let mut jobs = lock(&JOBS);
-    let mut job = lock(&shared);
+/// Gives a job a number, if it has none and the shell has job control.
+fn number(job: &Mutex<Job>) -> usize {
+    let last = lock(&JOBS).iter().map(|j| lock(j).id).max();
+    let mut job = lock(job);
     if job.id == 0 && job.term.is_some() {
-        job.id = jobs.iter().map(|j| lock(j).id).max().unwrap_or(0) + 1;
+        job.id = last.unwrap_or(0) + 1;
     }
-    let id = job.id;
-    drop(job);
-    jobs.push(shared);
-    id
+    job.id
 }
 
-/// What `$(cmd &)` gives: its job, to wait for or stop.
+/// As prsh ends, ends what it still runs: SIGTERM to its children until nothing is left, and
+/// SIGKILL after 10 s. From here on the kernel gives it each process whose parent ends, so what
+/// they started ends too, but not what a finished command left behind. With `says`, says how many
+/// jobs were left. For a forked process none are: `poll` finds that those of its parent have ended.
+pub fn end_all(says: bool) {
+    let mut told = BTreeSet::new();
+    let mut left = 0;
+    for job in lock(&JOBS).iter() {
+        let mut job = lock(job);
+        left += usize::from(!job.poll() && !job.told);
+        if job.told {
+            told.extend(job.targets());
+        }
+    }
+    if says && left > 0 {
+        let how = "job.wait() waits for one, setsid -f keeps a program running";
+        eprintln!("prsh: background jobs that end with it: {left} ({how})");
+    }
+    if std::fs::metadata("/proc/thread-self/children").is_err() {
+        return; // the kernel ends the jobs, once prsh has ended
+    }
+    unsafe {
+        for s in (1..32).filter(|&s| s != SIGCHLD) {
+            libc::signal(s, libc::SIG_IGN); // only `kill -9` stops this
+        }
+        libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0); // some children wait for that
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+    }
+    let start = Instant::now();
+    loop {
+        let mut status = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+        if pid > 0 {
+            // One that sets the terminal back as it ends (`vim`) stops until it has it.
+            if libc::WIFSTOPPED(status) && job_control().is_some() {
+                unsafe { libc::tcsetpgrp(STDIN, libc::getpgid(pid)) };
+                unsafe { libc::kill(target(pid), SIGCONT) };
+            }
+            continue;
+        }
+        // Also waits for what isn't its child, in the group of one: its parent had ended before.
+        told.retain(|&target| unsafe { libc::kill(target, 0) } == 0);
+        let seconds = start.elapsed().as_secs();
+        if pid < 0 && told.is_empty() || seconds > 10 {
+            return; // nothing is left, or only another user's
+        }
+        // Each thread has its own.
+        let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
+        let children = threads.flat_map(|t| std::fs::read_to_string(t?.path().join("children")));
+        let children: String = children.collect();
+        for target in children.split_whitespace().flat_map(str::parse).map(target) {
+            if told.insert(target) {
+                terminate(target); // once: some take a second one for "at once"
+            }
+        }
+        for &target in told.iter().filter(|_| seconds == 10) {
+            unsafe { libc::kill(target, libc::SIGKILL) };
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A signal that ends prsh, or a crash, also ends what it runs. Its handler may interrupt anything,
+/// so it can't do that: by a single system call, prsh becomes `prsh --end`, which has the same
+/// children. After Python's own handlers, so that Python still sees the default ones.
+pub fn end_on_signals() {
+    extern "C" fn end(signal: i32) {
+        let number = [b'0' + (signal / 10) as u8, b'0' + (signal % 10) as u8, 0];
+        let [name, option] = [c"prsh", c"--end"].map(|text| text.as_ptr());
+        let args = [name, option, number.as_ptr().cast(), std::ptr::null()];
+        unsafe { libc::execv(c"/proc/self/exe".as_ptr(), args.as_ptr()) };
+        die(signal)
+    }
+    let others = [
+        SIGINT, SIGCHLD, SIGCONT, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH,
+    ];
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = end as *const () as usize;
+        action.sa_flags = libc::SA_ONSTACK; // the stack may be full
+        libc::sigfillset(&mut action.sa_mask); // no other signal until `end_all` ignores them
+        for s in (1..32).filter(|s| !others.contains(s)) {
+            let mut before: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(s, &action, &mut before);
+            if before.sa_sigaction == libc::SIG_IGN {
+                libc::sigaction(s, &before, std::ptr::null_mut()); // `nohup prsh`
+            }
+        }
+    }
+}
+
+/// `prsh --end SIGNAL`.
+pub fn end_of(signal: Option<&OsString>) -> ! {
+    end_all(false);
+    die(signal.and_then(|s| s.to_str()?.parse().ok()).unwrap_or(0))
+}
+
+/// Ends prsh of a signal, for what started it to know.
+pub fn die(signal: i32) -> ! {
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::sigprocmask(libc::SIG_SETMASK, &std::mem::zeroed(), std::ptr::null_mut());
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal)
+}
+
+/// What `$&` gives: its job, to wait for or stop.
 #[pyclass(name = "Job", frozen)]
 pub struct Handle(Shared);
 
@@ -218,7 +342,7 @@ impl Handle {
     }
 }
 
-/// What `$(cmd |)` gives: the lines of its output, as they come.
+/// What `$|` gives: the lines of its output, as they come.
 #[pyclass(name = "Lines")]
 pub struct Lines {
     job: Shared,
@@ -238,13 +362,11 @@ impl Lines {
         let Some(out) = &mut self.out else {
             return Ok(None);
         };
-        let mut line = read(py, out, Some(b'\n'), None)?;
+        let line = read_line(py, out)?;
         if !line.is_empty() {
-            if line.pop_if(|b| *b == b'\n').is_some() {
-                line.pop_if(|b| *b == b'\r');
-            }
-            let line = OsString::from_vec(line);
-            return Ok(Some(line.into_pyobject(py)?.into_any().unbind()));
+            let text = line.strip_suffix(b"\r\n").or(line.strip_suffix(b"\n"));
+            let text = OsStr::from_bytes(text.unwrap_or(&line));
+            return Ok(Some(text.into_pyobject(py)?.into_any().unbind()));
         }
         // Kept until it has ended: after a Ctrl-C here, the next call waits again.
         wait_background(py, &self.job)?;
@@ -254,21 +376,35 @@ impl Lines {
     }
 }
 
-/// Reads up to `end`, included, or to the end of the output. After a signal, `read_until` and
-/// `read_to_end` would read again: here Ctrl-C stops it, once `job`, if any, has ended (it got the
-/// Ctrl-C too, and what it still writes is part of how it ends).
-fn read(
-    py: Python,
-    out: &mut BufReader<PipeReader>,
-    end: Option<u8>,
-    job: Option<&Mutex<Job>>,
-) -> PyResult<Vec<u8>> {
+/// What `$!` gives: how a command ended, true if it succeeded.
+#[pyclass(name = "Result", frozen, get_all)]
+struct Ended {
+    out: Py<PyAny>,
+    err: Py<PyAny>,
+    code: i32,
+}
+
+#[pymethods]
+impl Ended {
+    fn __bool__(&self) -> bool {
+        self.code == 0
+    }
+
+    fn __repr__(&self, py: Python) -> PyResult<String> {
+        let (out, err) = (self.out.bind(py).repr()?, self.err.bind(py).repr()?);
+        Ok(format!("Result(out={out}, err={err}, code={})", self.code))
+    }
+}
+
+/// Reads a line, with its `\n`, or what comes before the end. After a signal, `read_until` would
+/// read again: here Ctrl-C stops it.
+fn read_line(py: Python, out: &mut BufReader<PipeReader>) -> PyResult<Vec<u8>> {
     let mut text = Vec::new();
     loop {
         let read: io::Result<()> = py.detach(|| {
             loop {
                 let buf = out.fill_buf()?;
-                let last = end.and_then(|end| buf.iter().position(|&b| b == end));
+                let last = buf.iter().position(|&b| b == b'\n');
                 let n = last.map_or(buf.len(), |k| k + 1);
                 text.try_reserve(n)?;
                 text.extend_from_slice(&buf[..n]);
@@ -279,14 +415,53 @@ fn read(
             }
         });
         match read {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                if job.is_none_or(|job| lock(job).poll()) {
-                    py.check_signals()?;
-                }
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => py.check_signals()?,
             read => return Ok(read.map(|()| text)?),
         }
     }
+}
+
+/// Reads the pipes to their ends, all at once: one that is full stops the command. Ctrl-C stops it
+/// once `job` has ended (it got the Ctrl-C too, and what it still writes is part of how it ends).
+fn read_all<const N: usize>(
+    py: Python,
+    mut pipes: [Option<PipeReader>; N],
+    job: &Mutex<Job>,
+) -> PyResult<[Vec<u8>; N]> {
+    const SIZE: usize = 1 << 16; // what a pipe holds
+    let mut texts = [const { Vec::new() }; N];
+    while pipes.iter().any(Option::is_some) {
+        let mut ready = pipes.each_ref().map(|pipe| libc::pollfd {
+            fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // The errors end with the job: a process that it left behind may still hold them.
+        let limit = if pipes[0].is_some() { -1 } else { 100 };
+        let found = py.detach(|| unsafe { libc::poll(ready.as_mut_ptr(), N as _, limit) });
+        if found <= 0 && lock(job).poll() {
+            py.check_signals()?;
+            if found == 0 {
+                break;
+            }
+        }
+        for (i, pipe) in pipes.iter_mut().enumerate() {
+            if let Some(from) = pipe
+                && ready[i].revents != 0
+            {
+                let text = &mut texts[i];
+                let start = text.len();
+                text.try_reserve(SIZE).map_err(io::Error::from)?;
+                text.resize(start + SIZE, 0);
+                let n = from.read(&mut text[start..])?;
+                text.truncate(start + n);
+                if n == 0 {
+                    *pipe = None;
+                }
+            }
+        }
+    }
+    Ok(texts)
 }
 
 impl Drop for Lines {
@@ -299,10 +474,7 @@ impl Drop for Lines {
             return;
         }
         lock(&self.job).terminate();
-        let waited = Python::attach(|py| py.detach(|| wait_job(&self.job, Wait::Background)));
-        if let Waited::Interrupted = waited {
-            lock(&JOBS).push(self.job.clone()); // without a number: nothing shows it
-        }
+        Python::attach(|py| py.detach(|| wait_job(&self.job, Wait::Background)));
     }
 }
 
@@ -328,8 +500,7 @@ pub fn flush_python(py: Python) -> PyResult<()> {
 /// (`multiprocessing`): the line editor may be reading.
 fn job_control() -> Option<&'static Term> {
     let main = |t: &&Term| unsafe { libc::gettid() } == t.pgid;
-    TERM.get()
-        .filter(|t| main(t) && !COMPLETING.load(Ordering::Relaxed))
+    TERM.get().filter(|t| main(t) && !COMPLETING.get())
 }
 
 /// The job numbers, which Tab completes after `fg` and `bg`.
@@ -378,7 +549,7 @@ pub fn init_job_control() {
                 _ => libc::kill(-pg, libc::SIGTTIN),
             };
         };
-        for s in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGQUIT] {
+        for s in [SIGTSTP, SIGTTIN, SIGTTOU, SIGQUIT] {
             libc::signal(s, libc::SIG_IGN);
         }
         let pid = libc::getpid();
@@ -389,6 +560,7 @@ pub fn init_job_control() {
         libc::tcgetattr(STDIN, &mut modes);
         let modes = Mutex::new(modes);
         let _ = TERM.set(Term {
+            fd: libc::fcntl(STDIN, libc::F_DUPFD_CLOEXEC, 3),
             pgid,
             before,
             modes,
@@ -435,6 +607,11 @@ pub struct Env;
 impl Env {
     fn __getitem__(&self, name: &str) -> Option<OsString> {
         env_get(name)
+    }
+
+    /// `${NAME}` in a command.
+    fn __call__(&self, py: Python, name: &str) -> PyResult<OsString> {
+        env_get(name).ok_or_else(|| simple_error(py, format!("${{{name}}} is not set")))
     }
 
     fn __setitem__(&self, py: Python, name: &str, value: &Bound<PyAny>) -> PyResult<()> {
@@ -516,11 +693,6 @@ fn expand(
                 }
             }
             Part::Slot(i) => add(&mut pattern, &to_os(&slots.get_item(*i)?)?),
-            Part::Env(name) => {
-                let v = env_get(name)
-                    .ok_or_else(|| simple_error(py, format!("${{{name}}} is not set")))?;
-                add(&mut pattern, &v);
-            }
         }
     }
     if let Some(text) = literal(&pattern) {
@@ -689,7 +861,7 @@ struct Proc {
 }
 
 /// A pipeline as `-x` shows it: expanded, and quoted so it reads (and pastes) as one `$(...)`.
-fn trace(procs: &[Proc], mode: u8) -> String {
+fn trace(procs: &[Proc]) -> String {
     let cmds: Vec<String> = procs
         .iter()
         .map(|p| {
@@ -704,12 +876,7 @@ fn trace(procs: &[Proc], mode: u8) -> String {
             text
         })
         .collect();
-    let end = match mode {
-        BACKGROUND => " &",
-        STREAM => " |",
-        _ => "",
-    };
-    format!("{}{end}", cmds.join(" | "))
+    cmds.join(" | ")
 }
 
 /// Arguments as they would be written: each as it is, or in `'...'` if it has anything but letters,
@@ -723,13 +890,15 @@ fn quote(args: &[OsString]) -> String {
     words.collect::<Vec<_>>().join(" ")
 }
 
-/// `__prsh_sh__(mode, text, *slots)`: what every `$word` and `$(...)` becomes.
+/// `__prsh_sh__(sign, text, *slots)`: what every `$` command becomes. The sign says what Python
+/// gets: its output, as text (`$`), a list of lines (`*`) or lines as they come (`|`), whether it
+/// succeeded (`?`), its output, errors and exit code (`!`), its job (`&`), or nothing (no sign: it
+/// is alone on its line).
 #[pyfunction]
-#[pyo3(name = "__prsh_sh__", signature = (mode, text, *slots))]
-pub fn sh(py: Python, mode: u8, text: &str, slots: &Bound<PyTuple>) -> PyResult<Py<PyAny>> {
-    let pipeline = syntax::parse(text).map_err(|e| PySyntaxError::new_err(e.msg))?;
+#[pyo3(name = "__prsh_sh__", signature = (sign, text, *slots))]
+pub fn sh(py: Python, sign: &str, text: &str, slots: &Bound<PyTuple>) -> PyResult<Py<PyAny>> {
     let mut procs = Vec::new();
-    for cmd in &pipeline.cmds {
+    for cmd in &syntax::parse(text).map_err(|e| PySyntaxError::new_err(e.msg))? {
         let mut args = Vec::new();
         for w in &cmd.words {
             expand(py, w, slots, true, &mut args)?;
@@ -743,7 +912,7 @@ pub fn sh(py: Python, mode: u8, text: &str, slots: &Bound<PyTuple>) -> PyResult<
             let globs = *kind != RedirKind::HereStr; // `<<<` gives a text
             expand(py, word, slots, globs, &mut target)?;
             let Ok([target]) = <[OsString; 1]>::try_from(target) else {
-                let msg = "a redirection needs exactly one file name";
+                let msg = "a redirection needs exactly one file name (or text, for <<<)";
                 return Err(simple_error(py, msg.into()));
             };
             redirs.push((*kind, target));
@@ -752,98 +921,142 @@ pub fn sh(py: Python, mode: u8, text: &str, slots: &Bound<PyTuple>) -> PyResult<
     }
 
     flush_python(py)?; // keep Python's own output in order with the commands' output
-    if TRACE.load(Ordering::Relaxed) && !COMPLETING.load(Ordering::Relaxed) {
-        eprintln!("+ {}", shown(&trace(&procs, mode)));
+    if TRACE.load(Ordering::Relaxed) && !COMPLETING.get() {
+        eprintln!("+ {}", shown(&trace(&procs)));
     }
 
     let builtin_in = |p: &Proc| BUILTINS.into_iter().find(|name| p.args[0] == **name);
     if let Some(name) = procs.iter().find_map(builtin_in) {
-        if procs.len() > 1 || !procs[0].redirs.is_empty() || mode == BACKGROUND || mode == STREAM {
-            let msg = "can't be used in a pipeline, be redirected, or end with & or |";
+        if procs.len() > 1 || !procs[0].redirs.is_empty() || !waits(sign) {
+            let msg = "can't be used in a pipeline, be redirected, or with $| or $&";
             return Err(simple_error(py, format!("{name} {msg}")));
         }
-        let out = builtin(py, name, &procs[0].args);
-        if mode == CAPTURE {
-            let out = out?;
-            return Ok(PyString::new(py, out.trim_end_matches('\n'))
-                .into_any()
-                .unbind());
-        }
-        let done = out.map(|out| {
+        let (done, out) = match builtin(py, name, &procs[0].args) {
+            Ok(out) => (Ok(()), out),
+            Err(e) => (Err(e), String::new()),
+        };
+        if !captures(sign) {
             print!("{out}");
             let _ = io::stdout().flush();
-        });
-        return if mode == STATUS {
-            status(py, done)
-        } else {
-            done.map(|_| py.None())
-        };
+        }
+        return value(py, sign, done, out.as_bytes(), None);
     }
-    execute(py, procs, mode, text)
+    execute(py, procs, sign, text)
 }
 
-/// Starts the commands, then waits for them, or returns the value of `&` or `|`.
-fn execute(py: Python, procs: Vec<Proc>, mode: u8, text: &str) -> PyResult<Py<PyAny>> {
+/// Whether Python gets the output, which goes to the terminal otherwise.
+fn captures(sign: &str) -> bool {
+    ["$", "*", "|", "!"].contains(&sign)
+}
+
+/// Whether Python gets its value once the command has ended, and not while it runs.
+fn waits(sign: &str) -> bool {
+    !["|", "&"].contains(&sign)
+}
+
+/// What Python gets from a command that has ended. `errors` is what it wrote to stderr, for `$!`.
+fn value(
+    py: Python,
+    sign: &str,
+    done: PyResult<()>,
+    out: &[u8],
+    errors: Option<Vec<u8>>,
+) -> PyResult<Py<PyAny>> {
+    let (code, why) = match done {
+        Ok(()) => (0, String::new()),
+        // A failure is a value too. Ctrl-C, and what kept it from starting, still raise.
+        Err(e) if ["?", "!"].contains(&sign) && e.is_instance_of::<ShellError>(py) => {
+            let e = e.value(py);
+            (e.getattr("code")?.extract()?, e.str()?.extract()?) // `to_string` would lose a Ctrl-C
+        }
+        Err(e) => return Err(e),
+    };
+    let text = |out| PyResult::Ok(trimmed(out).into_pyobject(py)?.into_any());
+    let value = match sign {
+        "$" => text(out)?,
+        "*" => text(out)?.call_method0("splitlines")?,
+        "?" => PyBool::new(py, code == 0).to_owned().into_any(),
+        "!" => {
+            let err = errors.unwrap_or(why.into_bytes()); // prsh's own commands write nothing
+            let (out, err) = (text(out)?.unbind(), text(&err)?.unbind());
+            Bound::new(py, Ended { out, err, code })?.into_any()
+        }
+        _ => return Ok(py.None()),
+    };
+    Ok(value.unbind())
+}
+
+/// An output as text: without the new lines at its end.
+fn trimmed(out: &[u8]) -> &OsStr {
+    let end = out.iter().rposition(|b| *b != b'\n').map_or(0, |i| i + 1);
+    OsStr::from_bytes(&out[..end])
+}
+
+/// Starts the commands. Python gets the job or its lines at once, or a value when it has ended.
+fn execute(py: Python, procs: Vec<Proc>, sign: &str, text: &str) -> PyResult<Py<PyAny>> {
     reap_jobs(false);
     let term = job_control();
+    let (errors, writer) = (sign == "!").then(io::pipe).transpose()?.unzip();
     let mut job = Job {
         id: 0,
         term,
         pgid: 0,
-        sessions: mode == STREAM && term.is_some(),
-        text: text.to_string(),
+        sessions: match sign {
+            "|" => term.is_some(),
+            "&" => term.is_none(),
+            _ => false,
+        },
+        told: false,
+        text: text.trim().to_string(),
         children: Vec::new(),
+        errors: writer,
     };
     let last = procs.len() - 1;
     let mut output = None; // the last started command's, when it goes to a pipe
     let started = procs.into_iter().enumerate().try_for_each(|(k, p)| {
-        let piped = k < last || mode == CAPTURE || mode == STREAM;
-        output = start(py, p, output.take(), piped, mode, &mut job)?;
+        let piped = k < last || captures(sign);
+        output = start(py, p, output.take(), piped, waits(sign), &mut job)?;
         PyResult::Ok(())
     });
+    job.errors = None; // the commands have it: closed here, its end is theirs
     // A Ctrl-C that came before they started reached only prsh.
     let started = started.and_then(|()| py.check_signals());
     if started.is_err() {
         job.terminate(); // it, or a command that can't start, ends the others
     }
     let job = Arc::new(Mutex::new(job));
-    if mode == BACKGROUND && started.is_ok() {
-        add_job(job.clone());
-        return Ok(Py::new(py, Handle(job))?.into_any());
-    }
-    if mode == STREAM && started.is_ok() {
-        let out = output.map(BufReader::new);
-        return Ok(Py::new(py, Lines { job, out })?.into_any());
+    lock(&JOBS).push(job.clone());
+    match sign {
+        "|" if started.is_ok() => {
+            let out = output.map(BufReader::new);
+            return Ok(Py::new(py, Lines { job, out })?.into_any());
+        }
+        "&" if started.is_ok() => {
+            number(&job);
+            return Ok(Py::new(py, Handle(job))?.into_any());
+        }
+        _ => {}
     }
 
-    let how = if mode == RUN { Wait::Run } else { Wait::Value };
+    let how = if sign.is_empty() {
+        Wait::Run
+    } else {
+        Wait::Value
+    };
     let wait = || wait_job(&job, how);
-    let (out, waited) = thread::scope(|s| {
+    let (read, waited) = thread::scope(|s| {
         // At the prompt another thread waits, if it can start: this one reads until Ctrl-C, that
         // one looks for Ctrl-Z.
         let prompt = term.filter(|_| output.is_some());
         let thread = prompt.and_then(|_| thread::Builder::new().spawn_scoped(s, wait).ok());
-        let pipe = output.map(|pipe| BufReader::with_capacity(1 << 16, pipe));
-        let out = pipe.map(|mut pipe| read(py, &mut pipe, None, Some(&job)));
+        let read = read_all(py, [output, errors], &job);
         let waited = py.detach(|| thread.map_or_else(wait, |t| t.join().unwrap()));
-        (out.transpose(), waited)
+        (read, waited)
     });
     started?;
-    let out = out?.map(|mut v| {
-        while v.last() == Some(&b'\n') {
-            v.pop();
-        }
-        OsString::from_vec(v)
-    });
-    let done = finish(py, job, waited, out.as_deref());
-    if mode == STATUS {
-        return status(py, done);
-    }
-    done?;
-    Ok(match out {
-        Some(o) => o.into_pyobject(py)?.into_any().unbind(),
-        None => py.None(),
-    })
+    let [out, errors] = read?;
+    let done = finish(py, &job, waited, captures(sign).then(|| trimmed(&out)));
+    value(py, sign, done, &out, Some(errors))
 }
 
 /// Starts one command of the job, which reads `input`, the output of the one before. With `piped`,
@@ -853,38 +1066,39 @@ fn start(
     p: Proc,
     input: Option<PipeReader>,
     piped: bool,
-    mode: u8,
+    waits: bool,
     job: &mut Job,
 ) -> PyResult<Option<PipeReader>> {
     let name = p.args[0].to_string_lossy();
     let fail = |msg: String, code| shell_error(py, msg, code, &p.args);
-    let (mut c, output) = command(py, &p, input, piped, mode, job)?;
+    let (mut c, output) = command(py, &p, input, piped, waits, job)?;
     let child = c.spawn().or_else(|e| match e.raw_os_error() {
         // Without a `#!` line, a script runs with `sh`, as in other shells: `Command` calls
         // `execvp`, which does that, only when there is a `pre_exec`.
         Some(libc::ENOEXEC) => unsafe { c.pre_exec(|| Ok(())) }.spawn(),
         _ => Err(e),
     });
-    let child = child.map_err(|e| match e.kind() {
+    let kind = |e: &io::Error| match e.kind() {
+        // By a folder of `PATH` that prsh can't open: the others don't have it.
+        PermissionDenied if !name.contains('/') && !program_exists(&p.args[0]) => NotFound,
+        kind => kind,
+    };
+    let child = child.map_err(|e| match kind(&e) {
         NotFound if program_exists(&p.args[0]) => {
             let msg = format!("{name}: the program that runs it (its #! line) is missing");
             fail(msg, 126)
+        }
+        NotFound if std::env::var_os(&p.args[0]).is_some() => {
+            let msg = format!("command not found: {name} (the variable is ${{{name}}})");
+            fail(msg, 127)
         }
         NotFound => fail(format!("command not found: {name}"), 127),
         _ => fail(format!("{name}: {}", why(&e)), 126),
     })?;
     let pid = child.id() as i32;
-    // Not for a stream: its `setsid` fails once it leads a process group.
-    if job.term.is_some() && !job.sessions {
-        if job.pgid == 0 {
-            job.pgid = pid;
-        }
-        unsafe {
-            libc::setpgid(pid, job.pgid);
-            if mode != BACKGROUND {
-                libc::tcsetpgrp(STDIN, job.pgid);
-            }
-        }
+    // `command` gave it its process group before it started.
+    if job.term.is_some() && !job.sessions && job.pgid == 0 {
+        job.pgid = pid;
     }
     job.children.push(Child {
         pid,
@@ -907,13 +1121,14 @@ fn command(
     p: &Proc,
     input: Option<PipeReader>,
     piped: bool,
-    mode: u8,
+    waits: bool,
     job: &Job,
 ) -> PyResult<(Command, Option<PipeReader>)> {
     let (output, writer) = piped.then(io::pipe).transpose()?.unzip();
     let mut stdin = input.map(OwnedFd::from);
     let mut stdout = writer.map(OwnedFd::from);
-    let mut stderr = None;
+    let errors = job.errors.as_ref().map(PipeWriter::try_clone).transpose()?;
+    let mut stderr = errors.map(OwnedFd::from);
     let mut err_to_out = false;
     for (kind, t) in &p.redirs {
         // Python opens it, so Ctrl-C stops the wait for the other end of a named pipe.
@@ -934,9 +1149,9 @@ fn command(
         match kind {
             RedirKind::In => stdin = open(libc::O_RDONLY)?,
             RedirKind::HereStr => {
-                // A file in memory: a pipe holds only the start of a long text, and the rest would
-                // be lost if prsh ends before the command has read it.
-                let fd = py.import("os")?.call_method1("memfd_create", ("<<<",))?;
+                // A file in memory: a pipe holds only the start of a long text, and to write the
+                // rest prsh would have to wait for the command.
+                let fd = py.import("os")?.call_method1("memfd_create", ("prsh",))?;
                 let mut file = unsafe { File::from_raw_fd(fd.extract()?) };
                 file.write_all(&[t.as_bytes(), b"\n"].concat())?;
                 file.rewind()?;
@@ -955,7 +1170,7 @@ fn command(
             None => io::stdout().as_fd().try_clone_to_owned()?,
         });
     }
-    let completing = COMPLETING.load(Ordering::Relaxed);
+    let completing = COMPLETING.get();
     let stdio = |fd: Option<OwnedFd>, null| match fd {
         Some(fd) => Stdio::from(fd),
         None if null => Stdio::null(),
@@ -963,54 +1178,44 @@ fn command(
     };
     // Streams and background commands read nothing, everywhere. At the prompt, nor do those without
     // job control, which would take what is typed.
-    let aside = mode == STREAM || mode == BACKGROUND || TERM.get().is_some() && job.term.is_none();
+    let aside = !waits || TERM.get().is_some() && job.term.is_none();
     let mut c = Command::new(&p.args[0]);
     c.args(&p.args[1..])
         .stdin(stdio(stdin, completing || aside))
         .stdout(stdio(stdout, false))
         .stderr(stdio(stderr, completing));
-    // With job control, it can be stopped and resumed. Others keep ignoring, as the shell does, the
-    // signals that stop a command: nothing could resume them.
-    if job.term.is_some() {
-        let (pgid, sessions, foreground) = (job.pgid, job.sessions, mode != BACKGROUND);
+    // The kernel sends SIGTERM to a background job however prsh ends, also with `kill -9`. Not to
+    // that of another thread, which would get it when the thread ends. Nor to the commands that
+    // scripts wait for: with a `pre_exec`, each would first copy the map of prsh's memory.
+    let main = unsafe { libc::gettid() == libc::getpid() };
+    let signal = if main { libc::SIGTERM } else { 0 };
+    if job.term.is_some() || !waits {
+        let (term, pgid, sessions) = (job.term, job.pgid, job.sessions);
         // Runs in the child between fork and exec: only async-signal-safe calls.
         unsafe {
             c.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, signal as libc::c_ulong);
                 if sessions {
-                    // At the prompt, a stream can't have the terminal: one that asks there fails,
-                    // not waits.
+                    // It can't have the terminal: one that asks there fails, not waits.
                     libc::setsid();
-                } else {
+                } else if let Some(term) = term {
                     libc::setpgid(0, pgid);
-                    if foreground {
-                        libc::tcsetpgrp(STDIN, libc::getpgrp());
+                    if waits {
+                        libc::tcsetpgrp(term.fd, libc::getpgrp());
                     }
                 }
-                for s in [
-                    libc::SIGINT,
-                    libc::SIGQUIT,
-                    libc::SIGTSTP,
-                    libc::SIGTTIN,
-                    libc::SIGTTOU,
-                ] {
-                    libc::signal(s, libc::SIG_DFL);
+                // With job control, it can be stopped and resumed. Others keep ignoring, as the
+                // shell does, the signals that stop a command: nothing could resume them.
+                for s in [SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU] {
+                    if term.is_some() {
+                        libc::signal(s, libc::SIG_DFL);
+                    }
                 }
                 Ok(())
             });
         }
     }
     Ok((c, output))
-}
-
-/// `$?(...)`: whether the command succeeded. Its failure is `False`, not a `ShellError`. What
-/// kept it from running (not found, a redirection's file) and Ctrl-C still raise.
-fn status(py: Python, done: PyResult<()>) -> PyResult<Py<PyAny>> {
-    let ok = match done {
-        Ok(()) => true,
-        Err(e) if e.is_instance_of::<ShellError>(py) => false,
-        Err(e) => return Err(e),
-    };
-    Ok(PyBool::new(py, ok).to_owned().into_any().unbind())
 }
 
 enum Waited {
@@ -1024,10 +1229,9 @@ enum Waited {
 /// How `wait_job` waits.
 #[derive(Clone, Copy, PartialEq)]
 enum Wait {
-    /// For a statement (`$(cmd)`, `fg`): it has the terminal, and Ctrl-Z stops it.
+    /// For a command alone on its line, or `fg`: it has the terminal, and Ctrl-Z stops it.
     Run,
-    /// For a command whose value is used (`x = $(cmd)`, `$?`): it has the terminal, and must
-    /// end, so Ctrl-Z is undone.
+    /// For a command whose value is used: it has the terminal, and must end, so Ctrl-Z is undone.
     Value,
     /// For a background job (`job.wait()`): the terminal stays the shell's, and a signal ends
     /// the wait, so Python sees Ctrl-C.
@@ -1064,7 +1268,7 @@ fn wait_job(shared: &Mutex<Job>, how: Wait) -> Waited {
             }
             unsafe {
                 libc::tcsetpgrp(STDIN, pgid);
-                libc::kill(-pgid, libc::SIGCONT);
+                libc::kill(-pgid, SIGCONT);
             }
         }
     };
@@ -1096,21 +1300,23 @@ fn wait_background(py: Python, job: &Mutex<Job>) -> PyResult<()> {
     }
 }
 
-/// After waiting: a stopped job goes in the table, and the code that ran it stops, as on Ctrl-C. A
+/// After waiting: a stopped job gets a number, and the code that ran it stops, as on Ctrl-C. A
 /// finished one raises if it failed.
-fn finish(py: Python, job: Shared, waited: Waited, out: Option<&OsStr>) -> PyResult<()> {
+fn finish(py: Python, job: &Mutex<Job>, waited: Waited, out: Option<&OsStr>) -> PyResult<()> {
     if let Waited::Stopped = waited {
-        let text = lock(&job).text.clone();
-        let id = add_job(job);
-        print!("\n[{id}] stopped  {text}"); // the prompt ends the line, as it does after `^C`
+        let id = number(job);
+        let job = lock(job);
+        print!("\n[{id}] {} stopped  {}", job.pid(), job.text); // the prompt ends the line
         let _ = io::stdout().flush();
         return Err(PyKeyboardInterrupt::new_err(()));
     }
+    lock(job).id = 0; // after `fg`: nothing to say at the next prompt
     let interrupted = |s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGINT;
-    if (lock(&job).children.iter()).any(|c| c.status.is_some_and(interrupted)) {
+    if (lock(job).children.iter()).any(|c| c.status.is_some_and(interrupted)) {
+        py.check_signals()?; // if prsh got the Ctrl-C too, or Python would raise a second one
         return Err(PyKeyboardInterrupt::new_err(()));
     }
-    check(py, &lock(&job), out)
+    check(py, &lock(job), out)
 }
 
 /// Turns exit statuses into exceptions (pipefail: any failing command fails the pipeline).
@@ -1133,18 +1339,21 @@ fn check(py: Python, job: &Job, out: Option<&OsStr>) -> PyResult<()> {
 
 // -------------------------------------------------------------------- builtins and jobs
 
-/// Takes a numbered job out of the table: the given one, else the last.
-fn take_job(py: Python, args: &[OsString]) -> PyResult<Shared> {
+/// The numbered job given, else the last. It becomes the last.
+fn find_job(py: Python, args: &[OsString]) -> PyResult<Shared> {
     let mut jobs = lock(&JOBS);
     let idx = match args.get(1) {
         None => jobs.iter().rposition(|j| lock(j).id > 0),
         Some(a) => {
-            let id: usize = a.to_string_lossy().parse().unwrap_or(0);
+            let id = a.to_string_lossy();
+            let id: usize = id.trim_start_matches('%').parse().unwrap_or(0); // `%1`, as in bash
             jobs.iter().position(|j| id > 0 && lock(j).id == id)
         }
     };
     let idx = idx.ok_or_else(|| simple_error(py, "no such job".into()))?;
-    Ok(jobs.remove(idx))
+    let job = jobs.remove(idx);
+    jobs.push(job.clone());
+    Ok(job)
 }
 
 fn builtin(py: Python, name: &str, args: &[OsString]) -> PyResult<String> {
@@ -1173,23 +1382,19 @@ fn builtin(py: Python, name: &str, args: &[OsString]) -> PyResult<String> {
                 .filter(|j| j.id > 0)
                 .map(|j| {
                     let state = if j.stopped() { "stopped" } else { "running" };
-                    format!("[{}] {state}  {}\n", j.id, j.text)
+                    format!("[{}] {} {state}  {}\n", j.id, j.pid(), j.text)
                 })
                 .collect())
         }
         "bg" => {
-            let job = take_job(py, args)?;
-            let msg = {
-                let j = lock(&job);
-                unsafe { libc::kill(-j.pgid, libc::SIGCONT) };
-                format!("[{}] {}\n", j.id, j.text)
-            };
-            add_job(job);
-            Ok(msg)
+            let job = find_job(py, args)?;
+            let j = lock(&job);
+            unsafe { libc::kill(-j.pgid, SIGCONT) };
+            Ok(format!("[{}] {}\n", j.id, j.text))
         }
         _ => {
             // fg
-            let job = take_job(py, args)?;
+            let job = find_job(py, args)?;
             let pgid = {
                 let j = lock(&job);
                 println!("{}", j.text);
@@ -1197,10 +1402,10 @@ fn builtin(py: Python, name: &str, args: &[OsString]) -> PyResult<String> {
             };
             unsafe {
                 libc::tcsetpgrp(STDIN, pgid);
-                libc::kill(-pgid, libc::SIGCONT);
+                libc::kill(-pgid, SIGCONT);
             }
             let waited = py.detach(|| wait_job(&job, Wait::Run));
-            finish(py, job, waited, None).map(|_| String::new())
+            finish(py, &job, waited, None).map(|_| String::new())
         }
     }
 }

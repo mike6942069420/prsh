@@ -2,4 +2,4 @@
 # finger, userdel and chage are linked to it.
 
 def complete(words):
-    return [line.split(":")[0] for line in $(getent passwd).splitlines()]
+    return [line.split(":")[0] for line in $*(getent passwd)]

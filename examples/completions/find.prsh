@@ -18,7 +18,7 @@ GUESS = """
 """.split()
 
 def names(database):
-    return [line.split(":")[0] for line in $(getent @database).splitlines()]
+    return [line.split(":")[0] for line in $*(getent @database)]
 
 def complete(words):
     before = words[-2]

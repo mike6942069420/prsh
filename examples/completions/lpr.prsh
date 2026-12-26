@@ -12,7 +12,7 @@ OPTIONS = {
 
 def first_words(*command):
     try:
-        return [line.split()[0] for line in $(@command).splitlines() if line.strip()]
+        return [line.split()[0] for line in $*(@command) if line.strip()]
     except ShellError:
         return []
 

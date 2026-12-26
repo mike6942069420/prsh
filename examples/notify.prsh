@@ -6,7 +6,7 @@ import sys, time
 command = sys.argv[1:]
 start = time.monotonic()
 try:
-    $(@command)
+    $ @command
     title, code = "done", 0
 except ShellError as e:
     title, code = f"failed ({e.code})", e.code
@@ -14,5 +14,5 @@ except KeyboardInterrupt:
     title, code = "interrupted", 130
 
 took = time.monotonic() - start
-$(notify-send @title @(f"{' '.join(command)}\n{took:.1f}s"))
+$ notify-send @title @(f"{' '.join(command)}\n{took:.1f}s")
 sys.exit(code)

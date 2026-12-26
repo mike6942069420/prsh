@@ -16,7 +16,7 @@ USERS = ("-a", "-A", "-d", "-M", "-U", "--add", "--administrators", "--delete", 
          "--users")
 
 def names(database):
-    return [line.split(":")[0] for line in $(getent @database).splitlines()]
+    return [line.split(":")[0] for line in $*(getent @database)]
 
 def complete(words):
     program, before, typed = os.path.basename(words[0]), words[-2], words[-1]

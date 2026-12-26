@@ -1,47 +1,49 @@
 #!/usr/bin/env prsh
 # A tour of the rules. It only reads: run it anywhere.
 
-# A command that is a statement on its own writes to the terminal.
-$(echo hello from ${USER})
+# After a $ and a space, the rest of the line is a command. On its own, it writes to the terminal.
+$ echo hello from ${USER}
 
 # When its value is used, a command gives its stdout, as a str without the final newline.
-kernel = $(uname -r)
+kernel = $ uname -r
 print("kernel:", kernel)
 
-# A command without arguments needs no brackets. A method call can follow it.
-print("in", $pwd, "with", len($ls.splitlines()), "entries")
+# In brackets, Python can go on after it. A command without arguments needs none.
+system, machine = $(uname -sm).split()
+print(system, "on", machine, "in", $pwd)
+
+# $* gives its lines, in a list.
+print(len($*ls), "entries here")
+for f in $*(ls /etc)[:3]:
+    print("/etc has", f)
 
 # Python values go in with @, each as exactly one argument, spaces and all...
 name = "a file with spaces.txt"
-$(echo @name)
+$ echo @name
 # ...except a list, or anything else a `for` loops over: one argument per element.
 words = ["one", "two", "three"]
-$(printf "%s\n" @words)
-# Any expression, with @(...). It works anywhere in a word, quoted or not, as $(...) and ${NAME} do.
-# A bare @ there is text.
-$(echo @(len(words) * 2) words)
-$(echo @(name).bak "for @(words[0])" --to=${HOME}/backups me@example.com)
+$ printf "%s\n" @words
+# Any expression, with @(...). All of these work anywhere in a word, quoted or not, but in '...'.
+$ echo @(len(words) * 2) words
+$ echo @name.bak "for @(words[0])" --to=${HOME}/backups me@example.com '@name'
 
 # Commands inside commands: their output is one argument.
-$(echo today is $(date +%A))
+$ echo today is $(date +%A)
 
 # Pipes, redirections, and a Python string as stdin.
-count = $(ls / | wc -l)
+count = $ ls / | wc -l
 print(int(count), "entries in /")
 text = "shout this"
-$(tr a-z A-Z <<< @text)
-$(sh -c 'echo to stdout; echo to stderr >&2' 2> /dev/null)
+$ tr a-z A-Z <<< @text
+$ sh -c 'echo to stdout; echo to stderr >&2' 2> /dev/null
 
 # Environment variables: read, set, unset.
 ${GREETING} = "hi"
-$(sh -c 'echo $GREETING from sh')
+$ sh -c 'echo $GREETING from sh'
 ${GREETING} = None
 print("GREETING is now", ${GREETING})
 
 # Loops, conditions and functions are Python's.
-for f in $(ls /etc).splitlines()[:3]:
-    print("/etc has", f)
-
 def lines(path):
     return int($(wc -l < @path))
 
@@ -49,21 +51,25 @@ print("/etc/passwd has", lines("/etc/passwd"), "lines")
 
 # A failed command raises ShellError.
 try:
-    $(false)
+    $false
 except ShellError as e:
     print("false failed with code", e.code)
 
-# $? gives True or False instead.
+# $? gives True or False instead...
 if not $?(grep -q nothing-at-all /etc/hostname):
     print("no match in /etc/hostname")
 
-# A trailing | gives its lines as it writes them, for one that keeps running or to stop early.
-# Leaving the loop ends the command.
-for path in $(find /etc -name '*.conf' 2> /dev/null |):
+# ...and $! everything: the output, the errors and the exit code.
+listing = $! ls /nowhere
+print("ls failed with code", listing.code, "and said", listing.err)
+
+# $| gives its lines as it writes them, for one that keeps running or to stop early. Leaving the
+# loop ends the command.
+for path in $|(find /etc -name '*.conf' 2> /dev/null):
     print("a config file:", path)
     break
 
-# A trailing & runs it in the background, and gives its job.
-job = $(sleep 0.1 &)
+# $& runs it in the background, and gives its job.
+job = $& sleep 0.1
 job.wait()
 print("job", job.pid, "ended")

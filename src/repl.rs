@@ -4,10 +4,11 @@ use crate::{Outcome, complete, exec, read, report, run, set_argv, syntax, why};
 use pyo3::prelude::*;
 use pyo3::types::IntoPyDict;
 use reedline::{
-    Color, ColumnarMenu, EditCommand, Emacs, ExternalPrinter, FileBackedHistory, KeyCode,
-    KeyModifiers, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch,
-    PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, SearchDirection, SearchQuery,
-    Signal, default_emacs_keybindings,
+    Color, ColumnarMenu, Completer, EditCommand, Editor, Emacs, ExternalPrinter, FileBackedHistory,
+    KeyCode, KeyModifiers, LineBuffer, Menu, MenuBuilder, MenuEvent, MenuSettings, Painter, Prompt,
+    PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent,
+    ReedlineMenu, SearchDirection, SearchQuery, Signal, Suggestion, UndoBehavior,
+    default_emacs_keybindings,
 };
 use std::borrow::Cow;
 use std::ffi::CStr;
@@ -16,6 +17,11 @@ use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// What prsh types at the start of each new line, for a command to follow. It is text like any
+/// other: to write Python, delete it.
+const START: &str = "$ ";
 
 /// `rc`: sets `sys.argv` and runs `~/.prshrc` first. Without it (`-i`), a script just did.
 pub fn run(rc: bool) -> i32 {
@@ -50,34 +56,23 @@ pub fn run(rc: bool) -> i32 {
     let host = CStr::from_bytes_until_nul(&host).unwrap_or_default();
     let host = host.to_string_lossy();
 
-    let mut shell = true;
     let mut warned = false; // by the last Ctrl-D, of the jobs left
     loop {
         run::reap_jobs(true);
         let dir = short_dir();
         let (ps1, ps2) = Python::attach(|py| (python_prompt(py, "ps1"), python_prompt(py, "ps2")));
-        let mut prompt = ShellPrompt {
-            ps1: ps1.unwrap_or_else(|| format!("\x1b[92m[{user}@{host}:{dir}]@\x1b[0m ")),
+        let prompt = ShellPrompt {
+            ps1: ps1.unwrap_or_else(|| format!("\x1b[92m[{user}@{host}:{dir}]\x1b[0m ")),
             ps2: ps2.unwrap_or_default(),
-            shell,
         };
         terminal_marks(&host, &dir);
-        rl = switch_line(rl, shell); // in shell mode, the line starts as `$()`, the cursor inside
-        let mut word = None;
-        let signal = loop {
-            match rl.read_line(&prompt) {
-                Ok(Signal::HostCommand(c)) if c == "mode" => {
-                    shell = !shell;
-                    prompt.shell = shell;
-                    rl = switch_line(rl, shell);
-                }
-                Ok(Signal::HostCommand(c)) if c == "word" => word = last_word(&mut rl, word),
-                Ok(Signal::HostCommand(_)) => rl = enter(rl),
-                other => break other,
-            }
-        };
-        rl = rl.with_immediately_accept(false);
-        match signal {
+        rl.run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(START.into())]);
+        let query = SearchQuery::everything(SearchDirection::Backward, None);
+        let history = rl.history().search(query).unwrap_or_default();
+        let mut lines = vec![String::new()];
+        lines.extend(history.into_iter().map(|e| e.command_line));
+        *LINES.lock().unwrap() = (lines, vec![0], None);
+        match rl.read_line(&prompt) {
             Ok(Signal::Success(line)) => {
                 if line.is_empty() {
                     continue;
@@ -98,7 +93,9 @@ pub fn run(rc: bool) -> i32 {
                 osc("133;D");
             }
             Ok(Signal::CtrlD) if !warned && !run::job_ids().is_empty() => {
-                println!("There are jobs left ($jobs lists them). Ctrl-D again leaves.");
+                println!(
+                    "There are jobs left ($jobs lists them). Ctrl-D again ends them, and leaves."
+                );
                 warned = true;
             }
             Ok(Signal::CtrlD) => return 0,
@@ -128,171 +125,274 @@ fn editor(home: Option<PathBuf>) -> Reedline {
             })
             .ok()
     });
-    let mut keys = default_emacs_keybindings();
-    // Tab completes afresh each time (closing the open menu first). Only arrows move in the menu.
-    keys.add_binding(
-        KeyModifiers::NONE,
-        KeyCode::Tab,
-        ReedlineEvent::Multiple(vec![
-            ReedlineEvent::Esc,
-            ReedlineEvent::Menu("completion".into()),
-        ]),
-    );
-    // Enter goes to `enter`, unless it takes a completion, or a Ctrl-R match: during the search
-    // `HistoryHintComplete` takes the match, and elsewhere it does nothing, as there are no hints.
-    // An Enter typed while a command runs comes as Ctrl-J.
-    let enter = ReedlineEvent::UntilFound(vec![
-        ReedlineEvent::MenuAccept,
-        ReedlineEvent::HistoryHintComplete,
-        ReedlineEvent::ExecuteHostCommand(String::new()),
+    // The keys that prsh changes. In an open menu, they move or choose, or close it (`Esc`).
+    // `HistoryHintComplete` takes the line that Ctrl-R's search found: elsewhere it does nothing, as
+    // there are no hints.
+    use ReedlineEvent::{
+        CtrlD, Edit, Esc, HistoryHintComplete, Menu, MenuAccept, MenuDown, MenuPageNext,
+        MenuPagePrevious, MenuUp, Multiple, Right, SearchHistory, Submit, UntilFound,
+    };
+    let completions = ColumnarMenu::default()
+        .with_name("completions")
+        .with_text_style(Default::default()) // plain, or the file's color
+        .with_match_text_style(Default::default())
+        .with_marker(""); // in place of the prompt indicator (none), so the line stays put
+    let mut menus = vec![Key(completions, None)];
+    let mut call = |function: fn(&mut LineBuffer)| {
+        let name = menus.len().to_string();
+        let menu = ColumnarMenu::default().with_name(&name);
+        menus.push(Key(menu, Some(function)));
+        Menu(name)
+    };
+    let enter = UntilFound(vec![
+        MenuAccept,
+        HistoryHintComplete,
+        Multiple(vec![Esc, call(enter), UntilFound(vec![Right, Submit])]),
     ]);
-    keys.add_binding(KeyModifiers::CONTROL, KeyCode::Char('j'), enter.clone());
-    keys.add_binding(KeyModifiers::NONE, KeyCode::Enter, enter);
-    // Ctrl-X switches shell mode and Alt-. puts in a last word, closing the menu, or leaving
-    // Ctrl-R as Esc does.
-    for (modifier, key, command) in [
-        (KeyModifiers::CONTROL, 'x', "mode"),
-        (KeyModifiers::ALT, '.', "word"),
+    let up = UntilFound(vec![MenuUp, call(|i| walk(i, 1))]);
+    let down = UntilFound(vec![MenuDown, call(|i| walk(i, -1))]);
+    let oldest = UntilFound(vec![MenuPagePrevious, call(|i| walk(i, isize::MAX))]);
+    let newest = UntilFound(vec![MenuPageNext, call(|i| walk(i, isize::MIN))]);
+    let start = Multiple(vec![Esc, call(to_start)]);
+    let word = Multiple(vec![Esc, call(last_word)]);
+    let end = Multiple(vec![Esc, call(leave), CtrlD]);
+    let undo = Multiple(vec![Edit(vec![EditCommand::Undo]), call(undone)]);
+    let tab = Multiple(vec![Esc, Menu("completions".into())]); // afresh each time
+    let cut = Edit(vec![EditCommand::CutBigWordLeft]); // up to a space
+    let line = Edit(vec![EditCommand::CutFromLineStart]); // not the lines of a block above it
+    let found = call(found);
+    let mut keys = default_emacs_keybindings();
+    for (modifier, key, event) in [
+        (KeyModifiers::NONE, KeyCode::Enter, enter.clone()),
+        (KeyModifiers::CONTROL, KeyCode::Char('j'), enter), // Enter typed while a command runs
+        (KeyModifiers::NONE, KeyCode::Up, up.clone()),
+        (KeyModifiers::CONTROL, KeyCode::Char('p'), up),
+        (KeyModifiers::NONE, KeyCode::Down, down.clone()),
+        (KeyModifiers::CONTROL, KeyCode::Char('n'), down),
+        (KeyModifiers::NONE, KeyCode::PageUp, oldest),
+        (KeyModifiers::NONE, KeyCode::PageDown, newest),
+        (KeyModifiers::NONE, KeyCode::Home, start.clone()),
+        (KeyModifiers::CONTROL, KeyCode::Char('a'), start),
+        (KeyModifiers::ALT, KeyCode::Char('.'), word),
+        (KeyModifiers::CONTROL, KeyCode::Char('d'), end),
+        (KeyModifiers::CONTROL, KeyCode::Char('z'), undo),
+        (KeyModifiers::NONE, KeyCode::Tab, tab),
+        (KeyModifiers::CONTROL, KeyCode::Char('w'), cut),
+        (KeyModifiers::CONTROL, KeyCode::Char('u'), line),
     ] {
-        keys.add_binding(
-            modifier,
-            KeyCode::Char(key),
-            ReedlineEvent::Multiple(vec![
-                ReedlineEvent::Esc,
-                ReedlineEvent::ExecuteHostCommand(command.into()),
-            ]),
-        );
+        keys.add_binding(modifier, key, event);
     }
+    // Ctrl-R's search has its own use for a few keys. As in bash, any other takes the line found,
+    // then does its work.
+    for (key, event) in keys.clone().get_keybindings() {
+        let events = match (key.modifier, key.key_code) {
+            (KeyModifiers::NONE, KeyCode::Enter | KeyCode::Esc | KeyCode::Backspace)
+            | (KeyModifiers::CONTROL, KeyCode::Char('g' | 'h' | 'j')) => {
+                vec![event.clone(), found.clone()]
+            }
+            _ => vec![HistoryHintComplete, found.clone(), event.clone()],
+        };
+        keys.add_binding(key.modifier, key.key_code, Multiple(events));
+    }
+    let search = Multiple(vec![call(search), SearchHistory]);
+    keys.add_binding(KeyModifiers::CONTROL, KeyCode::Char('r'), search);
     // Errors of completion files are printed above the line being edited. They are sent while a
     // key is handled, and reedline prints them right after it, so it needn't wake up to look.
     let errors = ExternalPrinter::default();
     let _ = complete::ERRORS.set(errors.sender());
-    Reedline::create()
+    let rl = Reedline::create()
         .use_bracketed_paste(true)
+        // Else each prompt asks the terminal where the cursor is, and once an answer comes late,
+        // they all take the one before theirs: they are drawn over the output above.
+        .with_frame_painter(true)
         .with_history(Box::new(history.unwrap_or_default())) // in memory only
         .with_external_printer(errors)
         .with_poll_interval(std::time::Duration::from_secs(3600))
         .with_completer(Box::new(complete::Shell))
         .with_quick_completions(true)
         .with_partial_completions(true)
-        .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-            ColumnarMenu::default()
-                .with_name("completion")
-                .with_text_style(Default::default()) // plain, or the file's color
-                .with_match_text_style(Default::default())
-                .with_marker(""), // in place of the prompt indicator (none), so the line stays put
-        )))
-        .with_edit_mode(Box::new(Emacs::new(keys)))
+        .with_edit_mode(Box::new(Emacs::new(keys)));
+    menus.into_iter().fold(rl, |rl, key| {
+        rl.with_menu(ReedlineMenu::EngineCompleter(Box::new(key)))
+    })
 }
 
-/// Works on the cursor's line, trimmed (keeping its indentation in a block). To shell mode, it goes
-/// in `$()` unless it is one command already. Back, one comes out of its `$()` or `$`. The cursor
-/// stays on its character.
-fn switch_line(mut rl: Reedline, shell: bool) -> Reedline {
-    let input = rl.current_buffer_contents();
-    let pos = rl.current_insertion_point();
-    let start = input[..pos].rfind('\n').map_or(0, |i| i + 1);
-    let end = input[pos..].find('\n').map_or(input.len(), |i| pos + i);
-    let line = input[start..end].trim();
-    let spaces = input[start..end].len() - input[start..end].trim_start().len();
-    let indent = match start {
-        0 => "",
-        _ => &input[start..start + spaces],
-    };
-    let pos = (pos - start).saturating_sub(spaces).min(line.len());
-    let (line, pos) = match syntax::command(line) {
-        Some((text, start)) if !shell => {
-            (text.to_string(), pos.saturating_sub(start).min(text.len()))
+/// What a key opens. For Tab it's the menu of completions, which is closed when it has none: open,
+/// it would keep the arrows for itself. Other keys call a function on the input, which to reedline
+/// is a menu too, always empty. A host command, which it has for this, leaves `read_line` and can
+/// lose the keys typed next.
+struct Key(ColumnarMenu, Option<fn(&mut LineBuffer)>);
+
+#[rustfmt::skip]
+impl Menu for Key {
+    fn is_active(&self) -> bool { self.0.is_active() && !self.get_values().is_empty() }
+    fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
+        let Some(function) = self.1 else { return self.0.update_values(editor, completer) };
+        let before = editor.line_buffer().clone();
+        let mut after = before.clone();
+        function(&mut after);
+        if after != before {
+            // Ctrl-Z goes back to the text `before`. If only the cursor moved, there is none.
+            let moved = after.get_buffer() == before.get_buffer();
+            let undo = if moved { UndoBehavior::MoveCursor } else { UndoBehavior::CreateUndoPoint };
+            editor.edit_buffer(|input| *input = after, UndoBehavior::MoveCursor);
+            editor.edit_buffer(|_| (), undo);
         }
-        None if shell => (format!("$({line})"), pos + 2),
-        _ => (line.to_string(), pos),
-    };
-    let position = start + indent.len() + pos;
-    let input = format!("{}{indent}{line}{}", &input[..start], &input[end..]);
-    rl.run_edit_commands(&[
-        EditCommand::Clear,
-        EditCommand::InsertString(input),
-        EditCommand::MoveToPosition {
-            position,
-            select: false,
-        },
-    ]);
-    rl
+    }
+    // The rest is reedline's.
+    fn settings(&self) -> &MenuSettings { self.0.settings() }
+    fn set_active(&mut self, active: bool) { self.0.set_active(active) }
+    fn clear_input(&mut self) { self.0.clear_input() }
+    fn menu_event(&mut self, event: MenuEvent) { self.0.menu_event(event) }
+    fn can_quick_complete(&self) -> bool { self.0.can_quick_complete() }
+    fn can_partially_complete(&mut self, new: bool, e: &mut Editor, c: &mut dyn Completer) -> bool {
+        self.0.can_partially_complete(new, e, c)
+    }
+    fn reset_position(&mut self) { self.0.reset_position() }
+    fn update_working_details(&mut self, e: &mut Editor, c: &mut dyn Completer, p: &Painter) {
+        self.0.update_working_details(e, c, p)
+    }
+    fn replace_in_buffer(&self, editor: &mut Editor) { self.0.replace_in_buffer(editor) }
+    fn menu_required_lines(&self, columns: u16) -> u16 { self.0.menu_required_lines(columns) }
+    fn menu_string(&self, lines: u16, colors: bool) -> String { self.0.menu_string(lines, colors) }
+    fn min_rows(&self) -> u16 { self.0.min_rows() }
+    fn get_values(&self) -> &[Suggestion] { self.0.get_values() }
 }
 
-/// Where Alt-. put a word: from which history entry (0 is the newest), where, and the input then.
+/// What the keys keep until the next prompt: all the lines (the one being typed, then those of the
+/// history, newest first), the places of those shown so far, and the last word that Alt-. put.
+static LINES: Mutex<(Vec<String>, Vec<usize>, Option<Word>)> = Mutex::new((vec![], vec![], None));
+
+/// Up (1) and Down (-1) show the line this far, but go through a block's own lines first. As in
+/// bash, a line that was edited stays so when another is shown.
+fn walk(input: &mut LineBuffer, by: isize) {
+    input.clear_selection();
+    let (lines, shown, _) = &mut *LINES.lock().unwrap();
+    let place = shown[shown.len() - 1];
+    let to = place.saturating_add_signed(by).min(lines.len() - 1);
+    if by == 1 && !input.is_cursor_at_first_line() {
+        input.move_line_up();
+    } else if by == -1 && !input.is_cursor_at_last_line() {
+        input.move_line_down();
+    } else if to != place {
+        shown.push(to);
+        lines[place] = input.get_buffer().to_string();
+        input.set_buffer(lines[to].clone());
+        if by > 0 {
+            // At the end of a block's first line, for the next Up to leave the block.
+            input.move_to_start();
+            input.move_to_line_end();
+        }
+    }
+}
+
+/// Ctrl-Z may bring back a line from before an Up or a Down: the next one goes on from there.
+fn undone(input: &mut LineBuffer) {
+    let (lines, shown, _) = &mut *LINES.lock().unwrap();
+    let back = shown.iter().rposition(|&i| lines[i] == input.get_buffer());
+    shown.truncate(back.map_or(shown.len(), |i| i + 1));
+}
+
+/// Ctrl-R's search starts. The line is kept for Down, and its place, shown twice, is for `found`.
+fn search(input: &mut LineBuffer) {
+    let (lines, shown, _) = &mut *LINES.lock().unwrap();
+    let place = shown[shown.len() - 1];
+    lines[place] = input.get_buffer().to_string();
+    shown.push(place);
+}
+
+/// The search ended: Up and Down go on from the line it found, if any.
+fn found(input: &mut LineBuffer) {
+    let (lines, shown, _) = &mut *LINES.lock().unwrap();
+    let before = shown.len();
+    shown.dedup();
+    let text = input.get_buffer();
+    if shown.len() < before && lines[shown[shown.len() - 1]] != text {
+        shown.extend((1..lines.len()).find(|&i| lines[i] == text));
+    }
+}
+
+/// Where Alt-. put a word: from which of the lines, where, and the input then.
 struct Word {
-    entry: usize,
+    line: usize,
     place: Range<usize>,
     input: String,
 }
 
 /// Alt-. puts the last word of the last command at the cursor. Pressed again, with the input as it
-/// left it, it puts the one of the command before in its place. Python lines don't count.
-fn last_word(rl: &mut Reedline, word: Option<Word>) -> Option<Word> {
-    let (input, cursor) = (rl.current_buffer_contents(), rl.current_insertion_point());
-    let again = word.filter(|w| w.input == input && w.place.end == cursor);
-    let from = again.as_ref().map_or(0, |w| w.entry + 1);
-    let history = rl
-        .history()
-        .search(SearchQuery::everything(SearchDirection::Backward, None));
-    let mut found = history
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-        .skip(from);
-    let Some((entry, text)) =
-        found.find_map(|(i, e)| Some((i, syntax::last_word(&e.command_line)?.to_string())))
-    else {
-        return again;
-    };
-    let start = again.map_or(cursor, |w| w.place.start);
-    let end = start + text.len();
-    rl.run_edit_commands(&[
-        EditCommand::MoveToPosition {
-            position: start,
-            select: true,
-        },
-        EditCommand::InsertString(text),
-    ]);
-    let input = rl.current_buffer_contents().to_string();
-    Some(Word {
-        entry,
-        place: start..end,
-        input,
-    })
+/// left it, it puts the one of the command before in its place. Lines without one don't count.
+fn last_word(input: &mut LineBuffer) {
+    let (lines, _, last) = &mut *LINES.lock().unwrap();
+    let cursor = input.insertion_point();
+    let again = last
+        .as_ref()
+        .filter(|w| w.input == input.get_buffer() && w.place.end == cursor);
+    let from = again.map_or(0, |w| w.line) + 1;
+    let mut older = lines.iter().enumerate().skip(from);
+    if let Some((line, word)) = older.find_map(|(i, line)| Some((i, syntax::last_word(line)?))) {
+        let start = again.map_or(cursor, |w| w.place.start);
+        input.replace_range(start..cursor, word);
+        input.set_insertion_point(start + word.len());
+        *last = Some(Word {
+            line,
+            place: start..start + word.len(),
+            input: input.get_buffer().to_string(),
+        });
+    }
 }
 
-/// Enter runs the input, wherever the cursor is, unless it is `unfinished`: then it adds a line
-/// after the cursor's, indented like it (one level more after `:`). In a command's open bracket or
-/// quote, it breaks the line at the cursor instead: shell mode has put a `)` after it.
-fn enter(mut rl: Reedline) -> Reedline {
-    let input = rl.current_buffer_contents();
-    if !unfinished(input) {
-        let input = input.trim_end().to_string();
-        rl.run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(input)]);
-        return rl.with_immediately_accept(true); // the next `read_line` returns the input
+/// Ctrl-A goes to the start of the cursor's line: after its `$ `, and from there before it.
+fn to_start(input: &mut LineBuffer) {
+    let line = input.line_start_index();
+    let command = input.get_buffer()[line..].starts_with(START);
+    let text = line + if command { START.len() } else { 0 };
+    let again = input.insertion_point() == text;
+    input.set_insertion_point(if again { line } else { text });
+}
+
+/// Ctrl-D leaves when the input is empty, or a bare `$ `, which this empties.
+fn leave(input: &mut LineBuffer) {
+    if input.get_buffer() == START {
+        input.clear();
     }
-    let open = syntax::translate(input).is_err(); // a command, or a string
-    let pos = rl.current_insertion_point();
-    let start = input[..pos].rfind('\n').map_or(0, |i| i + 1);
-    let line = input[start..].split('\n').next().unwrap_or("");
+}
+
+/// Enter runs the input, wherever the cursor is, unless more can follow: then it adds a line after
+/// the cursor's, indented like it (one level more after `:`).
+fn enter(input: &mut LineBuffer) {
+    let typed = input.get_buffer().to_string();
+    let text = match typed.as_bytes() {
+        // A pasted command has a `$ ` or a sign of its own: the one that prsh typed is too many.
+        [b'$', b' ', b'$', c, ..] if *c == b' ' || syntax::SIGNS.contains(c) => &typed[2..],
+        _ => &typed,
+    };
+    let code = syntax::translate(text);
+    let more = match &code {
+        Ok(code) => unfinished(text, code),
+        Err(e) => e.incomplete, // in a command, or a string
+    };
+    if !more {
+        let end = text.trim_end(); // but a `\` keeps what comes after it
+        let text = if end.ends_with('\\') { text } else { end };
+        return input.set_buffer(if text == "$" { "" } else { text }.into()); // a bare `$ `
+    }
+    let line = &typed[input.line_start_index()..input.find_current_line_end()];
     let mut indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-    if line.trim_end().ends_with(':') {
+    if code.is_ok() && line.trim_end().ends_with(':') {
         indent.push_str("    ");
     }
-    if !open {
-        rl.run_edit_commands(&[EditCommand::MoveToLineEnd { select: false }]);
-    }
-    rl.run_edit_commands(&[EditCommand::InsertString(format!("\n{indent}"))]);
-    rl
+    input.move_to_line_end();
+    input.insert_str(&format!("\n{indent}"));
+    input.move_left(); // so that `Right` can move, and the input isn't submitted
 }
 
 /// `str(sys.ps1)` or `str(sys.ps2)`, evaluated before each prompt, when `.prshrc` sets it. If that
 /// fails, the traceback is printed and the default is used.
 fn python_prompt(py: Python, name: &str) -> Option<String> {
     let value = py.import("sys").ok()?.getattr(name).ok()?;
-    let text = value.str().and_then(|s| s.extract());
+    // Without the marks that readline needs around its colors.
+    let text = value.str().and_then(|s| s.extract::<String>());
+    let text = text.map(|text| text.replace(['\x01', '\x02'], ""));
     let _ = run::flush_python(py);
     text.map_err(|e| {
         if let Outcome::Interrupted = report(py, e) {
@@ -306,16 +406,11 @@ fn python_prompt(py: Python, name: &str) -> Option<String> {
 struct ShellPrompt {
     ps1: String,
     ps2: String,
-    /// Shell mode: the space that ends `ps1` shows as a red dot.
-    shell: bool,
 }
 
 impl Prompt for ShellPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
-        match self.ps1.strip_suffix(' ') {
-            Some(ps1) if self.shell => Cow::Owned(format!("{ps1}\x1b[91m•\x1b[0m")),
-            _ => Cow::Borrowed(&self.ps1),
-        }
+        Cow::Borrowed(&self.ps1)
     }
     fn render_prompt_right(&self) -> Cow<'_, str> {
         Cow::Borrowed("")
@@ -376,18 +471,15 @@ fn terminal_marks(host: &str, dir: &str) {
     osc(&format!("2;prsh {dir}"));
 }
 
-/// Whether Enter should add a line rather than run: an open bracket or quote, a line ending with
+/// Whether more can follow `input`, whose Python is `code`: an open bracket, a line ending with
 /// `:`, or an indented line of a block (an empty line ends the block).
-fn unfinished(input: &str) -> bool {
-    let mut code = match syntax::translate(input) {
-        Ok(code) => code,
-        Err(e) => return e.incomplete,
-    };
+fn unfinished(input: &str, code: &str) -> bool {
     let last = input.rsplit('\n').next().unwrap_or("");
     if last.trim().is_empty() {
         return false;
     }
-    let block = last.starts_with([' ', '\t']);
+    let mut code = code.to_string();
+    let block = last.starts_with([' ', '\t']) && input.contains('\n');
     if !block && !last.ends_with('\\') {
         code.push('\n'); // a block that ends there is whole
     }

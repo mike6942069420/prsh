@@ -22,7 +22,7 @@ MODULES = {}  # (interpreter, package) -> names
 def modules(python, package):
     if (python, package) not in MODULES:
         try:
-            MODULES[python, package] = $(@python -c @LIST @package).splitlines()
+            MODULES[python, package] = $*(@python -c @LIST @package)
         except ShellError:  # not a Python, or a package that fails to import
             MODULES[python, package] = []
     return MODULES[python, package]

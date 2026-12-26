@@ -9,9 +9,9 @@ folder = os.path.abspath(${1})
 name = os.path.basename(folder)
 dest = os.path.expanduser("~/backups")
 
-$(mkdir -p @dest)
+$ mkdir -p @dest
 archive = f"{dest}/{name}-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
-$(tar -czf @archive -C @(os.path.dirname(folder)) @name)
+$ tar -czf @archive -C @(os.path.dirname(folder)) @name
 print("saved", archive, $(du -h @archive | cut -f1))
 
 # Only this folder's: `notes-old-...` isn't one of `notes`.

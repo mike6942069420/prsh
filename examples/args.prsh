@@ -15,6 +15,6 @@ args = p.parse_args()
 text = f"hello {args.name}"
 for _ in range(args.times):
     if args.shout:
-        $(tr a-z A-Z <<< @text)
+        $ tr a-z A-Z <<< @text
     else:
-        $(echo @text)
+        $ echo @text

@@ -4,7 +4,7 @@
 def git(*args):
     """git's output as lines, or none when it fails (outside a repository...)."""
     try:
-        return $(git @args).splitlines()
+        return $*(git @args)
     except ShellError:
         return []
 

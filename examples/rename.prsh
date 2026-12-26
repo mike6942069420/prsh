@@ -16,6 +16,6 @@ for old in sorted(os.listdir(".")):
     if os.path.exists(new):
         print(f"skipped {old}: {new} exists")
     elif "--yes" in sys.argv:
-        $(mv -n -- @old @new)
+        $ mv -n -- @old @new
     else:
         print(f"{old} -> {new}")

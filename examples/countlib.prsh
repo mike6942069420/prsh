@@ -7,9 +7,7 @@ def lines(path):
 
 def matches(pattern, *paths):
     """The number of lines matching a pattern, in all the files."""
-    try:
-        return len($(grep -hE @pattern @paths).splitlines())
-    except ShellError as e:
-        if e.code == 1:  # no match
-            return 0
-        raise
+    r = $! grep -hE @pattern @paths
+    if r.code > 1:  # 1: no match
+        raise ValueError(r.err)
+    return len(r.out.splitlines())

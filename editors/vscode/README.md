@@ -5,31 +5,31 @@ language. In prsh, commands start with `$` and everything else is plain Python. 
 doesn't include prsh itself, which you install from its repository.
 
 ```prsh
-files = $(ls *.rs)
-for f in files.splitlines():
-    $(rustfmt @f)
+files = $*(ls *.rs)
+for f in files:
+    $ rustfmt @f
 if "main.rs" in files:
-    $(cargo build --release 2>&1 | tail -n @(n + 1))
+    $ cargo build --release 2>&1 | tail -n @(n + 1)
 ${EDITOR} = "vim"
 ```
 
 ## Highlighted
 - **Files:** `.prsh`, `~/.prshrc`, and scripts that start with `#!/usr/bin/env prsh`.
 - **Python**, with VS Code's own Python grammar.
-- **Commands:** `$(...)` and `$word` (and `$?(...)`, `$?word`), the command names, pipes, redirections, `&`, globs, `~` and
-  quotes.
-- **Python values in commands:** `@name` and `@(expr)`.
+- **Commands:** `$ ls -l`, `$(ls -l)` and `$ls`, and the same after a sign (`$*`, `$?`, `$!`, `$|`,
+  `$&`), with their names, pipes, redirections, globs, `~` and quotes.
+- **Python values in commands:** `@name` and `@(expr)`, also in a word or in double quotes.
 - **Environment variables:** `${NAME}`.
-- **Inside a word or double quotes:** only the forms with brackets, `@(expr)`, `${NAME}` and
-  `$(...)`.
-- **Errors:** `;`, `&&`, `||` and `>&` (except in `2>&1`) inside a command, which prsh doesn't
-  support.
+- **Errors:** what prsh doesn't support in a command (`;`, `&&`, `||`, `&`, and `>&` except in
+  `2>&1`), and a `$` that starts none (`$./run.sh`).
 
 ## Not included
 Error checking and completion: the Python extension doesn't analyse `.prsh` files. Run
 `prsh --check` for syntax errors.
 
 ## Changelog
+- **0.1.11** (2026-12-27): commands as prsh 0.13 reads them: `$ ls -l` up to the end of the line, the
+  signs `$*`, `$!`, `$|` and `$&`, and `@name` in a word or in double quotes.
 - **0.1.10** (2026-12-25): `1>`, and `@(...)`, `${NAME}` and `$(...)` inside a word, as prsh 0.11
   reads them. `>&` marked as an error, except in `2>&1`.
 - **0.1.9** (2026-12-21): `$?(...)` and `$?word`, as prsh 0.8 reads them, and `$?` inside a command

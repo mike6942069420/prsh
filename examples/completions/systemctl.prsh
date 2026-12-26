@@ -15,7 +15,7 @@ def units(words):
     for what in ("list-unit-files", "list-units"):
         try:
             found += [line.split()[0] for line in
-                      $(systemctl @scope @what --all --no-legend --plain).splitlines() if line]
+                      $*(systemctl @scope @what --all --no-legend --plain) if line]
         except ShellError:
             pass
     return found

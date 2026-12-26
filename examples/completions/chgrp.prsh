@@ -6,4 +6,4 @@ def complete(words):
                 "--reference="]
     if any(not w.startswith("-") for w in words[1:-1]):
         return None  # the group is given: files
-    return [line.split(":")[0] for line in $(getent group).splitlines()]
+    return [line.split(":")[0] for line in $*(getent group)]

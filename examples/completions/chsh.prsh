@@ -5,4 +5,4 @@ def complete(words):
         return [s for s in open("/etc/shells").read().split() if s.startswith("/")]
     if words[-1].startswith("-"):
         return ["-s", "--shell", "-l", "--list-shells"]
-    return [line.split(":")[0] for line in $(getent passwd).splitlines()]
+    return [line.split(":")[0] for line in $*(getent passwd)]

@@ -24,9 +24,9 @@ while True:
     now = state()
     if now != seen:
         seen = now
-        $(clear)
+        $clear
         try:
-            $(@command)
+            $ @command
             print("\n\x1b[32mok\x1b[0m")
         except ShellError as e:
             print(f"\n\x1b[31mfailed ({e.code})\x1b[0m")

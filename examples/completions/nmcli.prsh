@@ -3,6 +3,6 @@
 
 def complete(words):
     try:
-        return $(nmcli --complete-args @(words[1:])).splitlines()
+        return $*(nmcli --complete-args @(words[1:]))
     except ShellError:
         return []

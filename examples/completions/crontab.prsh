@@ -2,7 +2,7 @@
 
 def complete(words):
     if words[-2] == "-u":
-        return [line.split(":")[0] for line in $(getent passwd).splitlines()]
+        return [line.split(":")[0] for line in $*(getent passwd)]
     if words[-1].startswith("-"):
         return ["-e", "-i", "-l", "-r", "-u"]
     return None

@@ -15,7 +15,7 @@ def complete(words):
     if before in ("-c", "--command", "-w", "--whitelist-environment"):
         return []
     if before in ("-g", "-G", "--group"):
-        return [line.split(":")[0] for line in $(getent group).splitlines()]
+        return [line.split(":")[0] for line in $*(getent group)]
     if typed.startswith("-"):
         return OPTIONS
-    return [line.split(":")[0] for line in $(getent passwd).splitlines()]
+    return [line.split(":")[0] for line in $*(getent passwd)]

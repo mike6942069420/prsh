@@ -3,6 +3,77 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.13.0 (2026-12-27)
+- **Breaking:** a sign after the `$` says what Python gets, in place of a `&` or a `|` at the end of
+  the command. `$(server &)` is now `$&(server)`, and `$(journalctl -f |)` is `$|(journalctl -f)`.
+  The old forms are errors that say so, and `prsh --check *.prsh` finds them.
+- **Breaking:** at the prompt, each new line starts with `$ `, for a command to follow. It is text
+  like any other. To write Python, delete it, with two Backspaces or Ctrl-U. Shell mode and Ctrl-X
+  are gone, and the prompt no longer ends with `@`. Lines of the old history still run, and so does
+  a command pasted with a `$ ` or a sign of its own.
+- **Breaking:** a `$name` ends where a Python name ends. `$wl-paste` is now `$(wl-paste)`, and
+  `$./run.sh` is `$ ./run.sh`.
+- **Breaking:** in a command, `@name` and `$name` work anywhere in a word and in `"..."`, as the
+  forms with brackets do: `$ mv @f @f.bak`, `$ echo "by @name"`. They were text there. An address
+  (`me@host`) still is.
+- **Breaking:** all that prsh still runs ends with it: when a script is over, when you leave the
+  shell or close its window, and when a signal or a crash ends prsh. Each process gets SIGTERM, then
+  SIGKILL if it still runs 10 seconds later. Background jobs went on running, and so did what Python
+  started with `subprocess`. A script must wait for its jobs (`job.wait()`), or they are cut off,
+  and prsh says how many were. To keep a program running, write `$ setsid -f server`. `nohup` isn't
+  enough. After `kill -9`, only the jobs end, not what they started.
+- **Breaking:** a script's background job runs without a terminal, so `sudo` there fails at once
+  rather than ask for a password. Ctrl-C reaches only the script, and `job.kill()` also ends what the
+  job started, as at the prompt.
+- **Breaking:** bash's `` `cmd` `` and `$'...'`, outside quotes, are errors that say what to write
+  instead: `$(cmd)` and `@('...')`. They were plain text.
+- After a space, a command is the rest of the line: `$ ls -l`, `day = $ date +%F`. It was an error.
+- `$*(cmd)` gives a command's lines in a list, the same as `$(cmd).splitlines()`:
+  `for f in $*(git ls-files):`.
+- `$!(cmd)` gives a command's output, errors and exit code, also when it fails: `r = $!(git push)`,
+  then `if not r: print(r.err)`.
+- Up goes through every line of the history, whatever you typed, as in bash. Out of shell mode, it
+  found only the lines that start like what you typed. Ctrl-R searches.
+- Up and Down go on from the line shown also after you move the cursor or change that line, as in
+  bash. Up started again from the newest line, and Down did nothing. A changed line stays changed
+  until you press Enter.
+- In a Ctrl-R search, any other key takes the line found, then does its work, as in bash: Up shows
+  the line before it, and Home goes to its start. Most keys dropped the line, and Up looked for
+  another one.
+- Ctrl-W cuts back to the last space, so a whole path, as in bash. It cut only the last part, as
+  Alt-Backspace still does.
+- Tab with nothing to complete leaves the line alone, as in bash. `NO RECORDS FOUND` stayed open and
+  took the arrow keys, and a completion file that Ctrl-C stopped ran again at each key.
+- The screen no longer breaks when the terminal answers late, as after a connection that stalled for
+  2 seconds or a laptop that slept, nor when a program ends without reading that answer. Each later
+  prompt was drawn over the output, until you opened a new shell.
+- What a background job prints while you type stays on the screen, as in bash. The next key wiped it.
+- Over a slow connection (ssh), Enter runs the line at once, and the next prompt shows at once. prsh
+  asked the terminal where the cursor is four times for each command. It asks once now, at the first
+  key after a pause of a second. Keys that arrive together with Alt-. are no longer lost.
+- Ctrl-Z and `$ jobs` show the process ID: `[1] 4242 stopped  vim f`. `$ fg %1` works, as in bash.
+- Ctrl-A and Home go to the start of the command, after its `$ `, and pressed again, before it.
+- Alt-. also takes the last word of a command inside a line of Python: `x = $(ls foo)`.
+- `-x` shows the command of a job or a stream without its `&` or `|`.
+- Ctrl-U in a block cuts to the start of the cursor's line, as in bash. It cut the whole block.
+- A command whose stdin is a file always gets the terminal in time: `$ less < file` could be stopped
+  as it started.
+- A script can catch a Ctrl-C that stops its command: `except KeyboardInterrupt` around `$ make`. The
+  exception came twice, and the second one ended the script.
+- With a folder in `PATH` that you can't open (root's, after `su`), a program that doesn't exist is
+  "command not found", with exit code 127. It was "Permission denied", with 126.
+- The errors of a thread's command also show while Tab runs a completion file. They were lost.
+- `prsh -c` works with Python 3.11 and 3.12, and `prsh s.prsh | head` ends quietly before 3.14.
+- In a command, `@name` next to a sign such as `“`, `…` or `€` is its value: `$ echo “@n” @n€`. It
+  was text, or a syntax error.
+- A command that is only a comment, `$ # note`, runs nothing. In shell mode, it waited for more.
+- A line of Python that starts with a space shows its error at once. It took a second Enter.
+- `prsh 2> file` in a terminal reads what you type as a script, as bash does. It stayed at a prompt
+  that went to the file.
+- Clearer errors for `$ echo $HOME` (write `${HOME}`), `$ make &> log` (write `> log 2>&1`),
+  `if $? test -f x:` (put the command in brackets), `$ diff <(ls a) <(ls b)` (write to a file first)
+  and `$ cat <<< @list`.
+
 ## 0.12.0 (2026-12-25)
 - `exit` ends the shell or the script, also in shell mode, where it was "command not found".
   `$(exit 3)` ends it with status 3.

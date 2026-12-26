@@ -1,44 +1,41 @@
 #!/usr/bin/env prsh
 # Failures are exceptions: a script stops at the first one, unless it catches it.
+import sys
 
 # Test a command: $? gives True or False instead of raising.
 if $?(grep -q '^root:' /etc/passwd):
     print("root has an account")
 
 # Allow a failure.
-$?(rm /tmp/prsh-example-that-does-not-exist 2> /dev/null)
+$? rm /tmp/prsh-example-that-does-not-exist 2> /dev/null
 
-# Look at it: its exit code, its command, and its output when it was captured.
-try:
-    out = $(sh -c 'echo partial output; exit 3')
-except ShellError as e:
-    print("code:", e.code)
-    print("cmd:", e.cmd)
-    print("out:", repr(e.out))
+# Look at it: $! gives the output, the errors and the exit code, whatever happened.
+r = $! sh -c 'echo partial output; echo oops >&2; exit 3'
+print("code:", r.code, "out:", r.out, "err:", r.err)
 
 # When the code matters: grep -q fails with 1 when nothing matches, 2 when it can't read.
 def has_line(path, text):
-    try:
-        $(grep -qF @text @path)
-        return True
-    except ShellError as e:
-        if e.code == 1:
-            return False
-        raise  # 2: grep itself failed (no such file...)
+    r = $! grep -qF @text @path
+    if r.code > 1:  # grep itself failed (no such file...)
+        sys.exit(r.err)
+    return bool(r)  # true if it succeeded
 
 print("root in passwd:", has_line("/etc/passwd", "root:"))
 print("nobody-at-all in passwd:", has_line("/etc/passwd", "nobody-at-all:"))
 
-# A pipeline fails if any of its commands fails...
+# As an exception, it has the exit code, the command, and the output when that was captured.
 try:
-    $(false | cat)
+    out = $ sh -c 'echo partial output; exit 3'
 except ShellError as e:
-    print("pipeline failed:", e.code)
+    print("code:", e.code, "cmd:", e.cmd, "out:", e.out)
+
+# A pipeline fails if any of its commands fails...
+print("false | cat worked:", $?(false | cat))
 
 # ...but not when a command is stopped because its reader stopped reading.
-first = $(yes | head -n 1)
+first = $ yes | head -n 1
 print("yes | head gives", repr(first))
 
 # Uncaught, it ends the script with the command's exit code (here 1), after the traceback.
-$(false)
+$false
 print("never printed")

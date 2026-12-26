@@ -3,15 +3,15 @@
 # unless given --yes.
 import sys
 
-main = "main" if "main" in $(git branch '--format=%(refname:short)').split() else "master"
-current = $(git branch --show-current)
-merged = [b for b in $(git branch --merged @main '--format=%(refname:short)').splitlines()
+main = "main" if "main" in $*(git branch '--format=%(refname:short)') else "master"
+current = $ git branch --show-current
+merged = [b for b in $*(git branch --merged @main '--format=%(refname:short)')
           if b not in (main, current)]
 
 if not merged:
     print("nothing to delete")
 elif "--yes" in sys.argv:
-    $(git branch -d @merged)
+    $ git branch -d @merged
 else:
     print(f"merged into {main}:", *merged, sep="\n  ")
     print("run again with --yes to delete them")

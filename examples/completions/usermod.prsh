@@ -6,7 +6,7 @@ OPTIONS = ["-a", "-c", "-d", "-e", "-f", "-g", "-G", "-l", "-L", "-m", "-p", "-r
            "--lock", "--move-home", "--shell", "--uid", "--unlock", "--create-home", "--system"]
 
 def names(database):
-    return [line.split(":")[0] for line in $(getent @database).splitlines()]
+    return [line.split(":")[0] for line in $*(getent @database)]
 
 def complete(words):
     before, typed = words[-2], words[-1]

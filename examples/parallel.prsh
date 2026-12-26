@@ -8,11 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 hosts = sys.argv[1:] or ["localhost", "1.1.1.1", "192.0.2.1"]
 
 def ping(host):
-    try:
-        out = $(ping -c 1 -W 2 @host)
-        return host, out.splitlines()[1].split("time=")[-1]
-    except ShellError:
-        return host, "no answer"
+    r = $! ping -c 1 -W 2 @host
+    return host, r.out.splitlines()[1].split("time=")[-1] if r else "no answer"
 
 with ThreadPoolExecutor() as pool:
     for host, result in pool.map(ping, hosts):

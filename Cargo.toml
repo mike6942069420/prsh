@@ -1,6 +1,6 @@
 [package]
 name = "prsh"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A shell with Python as its language"
@@ -18,6 +18,10 @@ reedline = "0.54"
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
 lscolors = "0.21"
 libc = "0.2"
+unicode-ident = "1"
+
+[dev-dependencies]
+vt100 = "0.18"
 
 [profile.release]
 lto = true

@@ -16,7 +16,7 @@ def services():
     except OSError:
         pass
     try:
-        units = $(systemctl list-unit-files --type=service --no-legend).splitlines()
+        units = $*(systemctl list-unit-files --type=service --no-legend)
     except ShellError:
         units = []
     return found + [u.split()[0].removesuffix(".service") for u in units if "@." not in u]

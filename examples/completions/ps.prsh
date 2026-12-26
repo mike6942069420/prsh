@@ -22,9 +22,9 @@ def values(option):
     if option == "-C":
         return list(processes().values())
     if option in ("-u", "-U", "--user"):
-        return [line.split(":")[0] for line in $(getent passwd).splitlines()]
+        return [line.split(":")[0] for line in $*(getent passwd)]
     if option in ("-o", "-O", "--format", "--sort"):
-        return [line.split()[0] for line in $(ps L).splitlines() if line.strip()]
+        return [line.split()[0] for line in $*(ps L) if line.strip()]
     return None
 
 def complete(words):

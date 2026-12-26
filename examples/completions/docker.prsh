@@ -6,7 +6,7 @@
 
 def complete(words):
     try:
-        *lines, directive = $(@(words[0]) __complete @(words[1:])).splitlines()
+        *lines, directive = $*(@(words[0]) __complete @(words[1:]))
     except (ShellError, ValueError):  # it failed, or printed nothing
         return []
     flags = int(directive.lstrip(":") or 0)

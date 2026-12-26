@@ -14,8 +14,8 @@ def complete(words):
     try:
         if before == "-t":
             # "  browse  browse dependency graph in a web browser"
-            return [line.split()[0] for line in $(ninja @chosen -t list).splitlines()[1:] if line]
+            return [line.split()[0] for line in $*(ninja @chosen -t list)[1:] if line]
         # "all: phony", "build/main.o: cc"
-        return [line.rpartition(": ")[0] for line in $(ninja @chosen -t targets all).splitlines()]
+        return [line.rpartition(": ")[0] for line in $*(ninja @chosen -t targets all)]
     except ShellError:  # no build.ninja
         return []

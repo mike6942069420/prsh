@@ -11,7 +11,7 @@ def complete(words):
     if before in ("-s", "--signal"):
         return [s.name[3:] for s in signal.Signals]
     if before in ("-u", "--user"):
-        return [line.split(":")[0] for line in $(getent passwd).splitlines()]
+        return [line.split(":")[0] for line in $*(getent passwd)]
     if typed.startswith("-"):
         return OPTIONS + ["-" + s.name[3:] for s in signal.Signals]
     names = []

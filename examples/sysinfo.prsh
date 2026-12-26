@@ -7,7 +7,7 @@ def meminfo():
     return {k: int(v.split()[0]) // 1024 for k, v in info.items()}  # MiB
 
 mem = meminfo()
-disk = $(df -h --output=used,size,pcent /).splitlines()[1].split()
+disk = $*(df -h --output=used,size,pcent /)[1].split()
 uptime = float(open("/proc/uptime").read().split()[0])
 
 print("host     ", $(uname -n), "-", $(uname -sr))

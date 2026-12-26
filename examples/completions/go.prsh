@@ -21,7 +21,7 @@ FLAGS = ["-a", "-C", "-n", "-o", "-p", "-race", "-msan", "-asan", "-cover", "-v"
 
 def lines(*args):
     try:
-        return $(go @args).splitlines()
+        return $*(go @args)
     except ShellError:
         return []
 

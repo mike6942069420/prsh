@@ -25,7 +25,7 @@ def complete(words):
         return options(words[0])
     if os.path.basename(words[0]) == "dpkg-reconfigure" or INSTALLED & set(words[1:-1]):
         try:
-            return $(dpkg-query -W -f '${Package}\n').splitlines()
+            return $*(dpkg-query -W -f '${Package}\n')
         except ShellError:
             return []
     return None

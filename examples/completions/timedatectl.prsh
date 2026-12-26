@@ -15,7 +15,7 @@ def complete(words):
         return COMMANDS
     if args[0] == "set-timezone" and len(args) == 1:
         if not ZONES:
-            ZONES.extend($(timedatectl list-timezones).splitlines())
+            ZONES.extend($*(timedatectl list-timezones))
         return ZONES
     if args[0] in ("set-ntp", "set-local-rtc") and len(args) == 1:
         return ["true", "false"]

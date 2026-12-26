@@ -10,7 +10,7 @@ COMMANDS = """
 
 def lines(*args):
     try:
-        return $(adb @args).splitlines()
+        return $*(adb @args)
     except ShellError:
         return []
 

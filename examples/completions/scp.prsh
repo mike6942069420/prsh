@@ -40,7 +40,7 @@ def remote(host, folder):
     home, rest = ("~/", folder[2:]) if folder.startswith("~/") else ("", folder)
     path = home + shlex.quote(rest) if rest else home or "."
     try:
-        return $(ssh -o BatchMode=yes -o ConnectTimeout=3 @host ls -ap1 -- @path).splitlines()
+        return $*(ssh -o BatchMode=yes -o ConnectTimeout=3 @host ls -ap1 -- @path)
     except ShellError:
         return []
 

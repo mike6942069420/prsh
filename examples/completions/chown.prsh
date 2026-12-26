@@ -4,7 +4,7 @@ OPTIONS = ["-R", "-c", "-f", "-h", "-v", "--recursive", "--changes", "--silent",
            "--dereference", "--no-dereference", "--from=", "--reference=", "--preserve-root"]
 
 def names(database):
-    return [line.split(":")[0] for line in $(getent @database).splitlines()]
+    return [line.split(":")[0] for line in $*(getent @database)]
 
 def complete(words):
     typed = words[-1]

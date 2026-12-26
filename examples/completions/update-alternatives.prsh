@@ -18,7 +18,7 @@ def complete(words):
             return []
     if len(words) > 3 and words[-3] in ("--set", "--remove"):
         try:
-            return $(@(words[0]) --list @before).splitlines()
+            return $*(@(words[0]) --list @before)
         except ShellError:
             return []
     return ACTIONS if len(words) == 2 or words[-1].startswith("-") else None

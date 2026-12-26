@@ -13,7 +13,7 @@ SNAPS = ("remove", "refresh", "revert", "info", "run", "enable", "disable", "get
 
 def first_column(*args):
     try:
-        return [line.split()[0] for line in $(snap @args).splitlines()[1:] if line]  # no header
+        return [line.split()[0] for line in $*(snap @args)[1:] if line]  # no header
     except ShellError:
         return []
 

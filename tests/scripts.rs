@@ -1,12 +1,13 @@
 //! Runs the real binary on scripts and checks stdout, stderr and the exit code.
 
 use std::ffi::OsStr;
-use std::io::{PipeWriter, Write};
+use std::io::{PipeWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
 struct Out {
@@ -272,7 +273,13 @@ fn quoting() {
         "quoting",
         r#"n = 1
 $(printf '[%s]' 'lit @n ${HOME} $(x)' "dq @(n) it's @n me@n.com" a\ b "\$\@\"\\" "\x" @n)"#,
-        r#"[lit @n ${HOME} $(x)][dq 1 it's @n me@n.com][a b][$@"\][\x][1]"#,
+        r#"[lit @n ${HOME} $(x)][dq 1 it's 1 me@n.com][a b][$@"\][\x][1]"#,
+    );
+    // Bash's `...` and $'...' are errors, but text in quotes or after a `\`.
+    ok(
+        "quoted_signs",
+        r#"$ printf '[%s]' "`a` $'b'" '`c`' \`d\$'e'"#,
+        "[`a` $'b'][`c`][`d$e]",
     );
     ok("continuation", "$(printf '[%s]' a\\\n  b)", "[a][b]");
     ok(
@@ -282,8 +289,56 @@ $(printf '[%s]' 'lit @n ${HOME} $(x)' "dq @(n) it's @n me@n.com" a\ b "\$\@\"\\"
     );
 }
 
-/// `$(...)`, `${NAME}` and `@(...)` work anywhere in a word, quoted or not, since one sees where
-/// they end. `$word`, `@name`, `~` and `#` are special only at its start.
+/// After a `$` and a space, the rest of the line is a command, on its own or as a value.
+#[test]
+fn the_rest_of_the_line() {
+    ok("line", "$ echo a | cat  # c\nif 1: $ echo b", "a\nb\n");
+    ok("line_value", "x = $ echo a  # c\nprint([x])", "['a']\n");
+    ok("line_status", "ok = $? test a = b\nprint(ok)", "False\n");
+    ok("line_path", "$ /bin/sh -c 'echo a'", "a\n");
+    fails(
+        "line_no_space",
+        "$/bin/ls",
+        1,
+        "expected a name, a ( or a space",
+    );
+    ok(
+        "line_goes_on",
+        "$ echo a |\n  cat\n$ echo 'b\nc' \\\n d",
+        "a\nb\nc d\n",
+    );
+}
+
+/// A name ends where names end, so what follows it needs no bracket. A file moved in a loop keeps
+/// its name.
+#[test]
+fn names_end_where_names_end() {
+    let d = dir_with("names", &[("a.md", "a"), ("b.md", "b"), ("old/x", "")]);
+    let code = "for f in $*ls:\n    if f != 'old': $ mv @f old/@f.bak\n\
+                $ ls old\nn = 5; $ echo --n=@n \"n is @n\"\nprint($pwd+'/x' == ${PWD}+'/x')";
+    let o = run_in(&d, &["-c", code], "");
+    assert_eq!(
+        o.out, "a.md.bak\nb.md.bak\nx\n--n=5 n is 5\nTrue\n",
+        "{}",
+        o.err
+    );
+}
+
+/// A character that isn't ASCII is a letter only if Python takes it in a name. Another one ends
+/// the name before it, and the `@` after it isn't an address's. Python takes more than letters: an
+/// accent of its own, the signs of other scripts.
+#[test]
+fn names_next_to_any_character() {
+    let code = "x, é, e\u{301}2, नमस्ते, x·y = 'abcde'\n\
+                $ echo \"“@x «@x n°@x ✅@x\" é@x\n\
+                $ echo \"@x… @x€ @x° «\u{a0}@x\u{a0}» @x’s\" @x— a$echo…\n\
+                $ echo @é @e\u{301}2 @नमस्ते @x·y";
+    let expected = "“a «a n°a ✅a é@x\na… a€ a° «\u{a0}a\u{a0}» a’s a— a…\nb c d e\n";
+    ok("any_character", code, expected);
+}
+
+/// Commands, values and `${NAME}` work anywhere in a word, quoted or not, but in `'...'`. The `@`
+/// of an address is text. `~` and `#` are special only at its start.
 #[test]
 fn forms_inside_a_word() {
     let d = dir_with("inside", &[("a-1.txt", "one"), ("a-2.txt", "two")]);
@@ -291,7 +346,7 @@ fn forms_inside_a_word() {
 ${A}, n = "x y", 5
 $(printf '[%s]' a${A} ${A}/${A} ${A}${A}.c a@(n)b @(n)@(n) --k=$(echo v w)! "<@(n)>"@(n)'@(n)' @n@(n))
 print()
-$(printf '[%s]' a$A a@n me@n.com a~ ~me ~@(n) ""~ ~"" a#b 5$ \${A} "@n $A ~ #" a@ a$ @ $)
+$(printf '[%s]' x$echo. "$echo-" a@n me@n.com ${A}@n x/@n.c "@n, me@n" '@n $A' a~ ~me ~@(n) ""~ ~"" a#b 5$ \${A} a@ a$ @ $ @5 HEAD@{1})
 print()
 print($(echo ~/@(n)) == ${HOME} + "/5")
 # In a file name, a pattern, a list's items and over lines too.
@@ -305,7 +360,7 @@ print("line", __import__("inspect").currentframe().f_lineno)
 "#;
     let o = run_in(&d, &["-c", code], "");
     let expected = "[ax y][x y/x y][x yx y.c][a5b][55][--k=v w!][<5>5@(n)][55]\n\
-                    [a$A][a@n][me@n.com][a~][~me][~5][~][~][a#b][5$][${A}][@n $A ~ #][a@][a$][@][$]\n\
+                    [x.][-][a@n][me@n.com][x y@n][x/5.c][5, me@n][@n $A][a~][~me][~5][~][~][a#b][5$][${A}][a@][a$][@][$][@5][HEAD@{1}]\n\
                     True\nonetwothree\n[x5y]\nline 15\n";
     assert_eq!(o.out, expected, "{}", o.err);
     fails("inside_unset", "$(echo a${NOPE})", 1, "${NOPE} is not set");
@@ -670,10 +725,10 @@ $(sh -c 'echo to stdout >&2' 2>&1)
 }
 
 /// A background command gets all of a long `<<<` text, also when it reads it once the script has
-/// ended.
+/// ended (`setsid -f`).
 #[test]
 fn a_long_text_for_a_background_command() {
-    let code = "text = 'x' * 1_000_000\n$(sh -c 'sleep 0.3; wc -c' <<< @text &)";
+    let code = "text = 'x' * 1_000_000\n$(setsid -f sh -c 'sleep 0.3; wc -c' <<< @text)";
     ok("here_string_background", code, "1000001\n");
 }
 
@@ -714,6 +769,19 @@ fn a_reader_gone_stops_the_script() {
     fails("own_pipe", code, 1, "BrokenPipeError: mine\n");
 }
 
+/// What older versions of Python lack: up to 3.12 the function that gives the lines of `-c` to
+/// tracebacks, and up to 3.13 the text of a print that failed, so that no later one fails.
+#[test]
+fn older_pythons() {
+    let without = "import linecache\nvars(linecache).pop('_register_code', None)\n";
+    let d = dir_with("older_python", &[("sitecustomize.py", without)]);
+    let o = output(command(&d, &["-c", "print('ok')"]).env("PYTHONPATH", &d));
+    assert_eq!((o.out.as_str(), o.err.as_str(), o.code), ("ok\n", "", 0));
+    let forgotten = "raise BrokenPipeError(32, 'Broken pipe')";
+    let o = output(command(&d, &["-c", forgotten]).stdout(closed_pipe()));
+    assert_eq!((o.err.as_str(), o.code), ("", 128 + libc::SIGPIPE));
+}
+
 /// Ctrl-C, then a failure, at each system call that prsh makes for a script, as `strace` can do.
 /// After a Ctrl-C it ends quietly, having done what came before. A failure changes nothing, or is
 /// told.
@@ -726,9 +794,10 @@ $(echo @x > out)
 $(cat < out)
 $(sort <<< @x)
 print($?(false), $(ls **/*.prsh))
-job = $(sleep 0.01 &)
+print($!(sh -c 'echo c >&2; exit 3'), $*(printf 'a\\nb'))
+job = $&(sleep 0.01)
 job.wait()
-for line in $(printf '1\\n2\\n' |): print(line)
+for line in $|(printf '1\\n2\\n'): print(line)
 $(cd /)
 ${FOO} = 'bar'
 $(printenv FOO PWD)
@@ -771,8 +840,11 @@ $(printenv FOO PWD)
 
             let (o, trace) = inject("signal=INT");
             let quiet = o.code == 130 && o.err.is_empty() && normal.out.starts_with(&o.out);
-            // It came too late to stop anything: after the last command.
+            // But for the end, where prsh looks for what still runs.
             let after = trace.split("--- SIGINT").nth(1).unwrap_or_default();
+            let end = |l: &&str| l.contains("wait4(-1") || l.contains("/proc/self/task");
+            let after: String = after.lines().filter(|l| !end(l)).collect();
+            // It came too late to stop anything: after the last command.
             let late = !after.contains("wait4(");
             assert!(quiet || late && o == normal, "Ctrl-C at {call}: {o:?}");
             // A pattern looks in no other folder.
@@ -878,7 +950,7 @@ fn ctrl_c_while_a_named_pipe_opens() {
     let code = "
 import os, signal, threading, time
 os.mkfifo('p')
-other = $(sh -c 'sleep 5; echo > p' > /dev/null 2>&1 &)  # so that this test ends if it fails
+other = $&(sh -c 'sleep 5; echo > p' > /dev/null 2>&1)  # so that this test ends if it fails
 threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
 start = time.time()
 try:
@@ -929,13 +1001,73 @@ fn long_failed_commands() {
     );
 }
 
+/// Ctrl-C stops the script, also when the command handles it and ends well, as `less +F` does, and
+/// when the script has a handler of its own, which runs too. A script that ignores it goes on, and
+/// so do its commands.
+#[test]
+fn ctrl_c_during_a_command() {
+    let handler = |handler| format!("import signal\nsignal.signal(signal.SIGINT, {handler})\n");
+    let killed = "$ sh -c 'kill -INT 0; sleep 5'"; // with prsh, as from the terminal
+    let asyncio = "
+import asyncio
+async def main():
+    try:
+        KILLED
+    finally:
+        print('cleaned')
+asyncio.run(main())";
+    for (code, out, exit) in [
+        (
+            "$ sh -c 'trap \"exit 0\" INT; kill -INT 0; sleep 5'".into(),
+            "",
+            130,
+        ),
+        (
+            handler("lambda *_: print('handler')") + killed,
+            "handler\n",
+            130,
+        ),
+        (
+            handler("signal.SIG_IGN") + "$ sh -c 'kill -INT 0; echo on'",
+            "on\nafter\n",
+            0,
+        ),
+        (asyncio.replace("KILLED", killed), "cleaned\n", 130),
+    ] {
+        let code = code + "\nprint('after')";
+        let mut c = command(&dir("ctrl_c_during"), &["-c", &code]);
+        let o = output(c.process_group(0));
+        let expected = (out, "", exit);
+        assert_eq!((&*o.out, &*o.err, o.code), expected, "{code}");
+    }
+}
+
+/// A script's own handler of a signal runs once the command has ended, as bash's `trap`, but at
+/// once in a job's `wait()` and in a loop over a stream. An error that it raises stops them.
+#[test]
+fn a_handler_waits_for_the_command() {
+    let code = "\
+import signal, time
+def ring(*_): raise TimeoutError
+signal.signal(signal.SIGALRM, ring)
+def waits(run):
+    start = time.monotonic()
+    signal.setitimer(signal.ITIMER_REAL, 0.1)
+    try: run()
+    except TimeoutError: return time.monotonic() - start > 0.8
+print(waits(lambda: $(sleep 1)), waits(lambda: $?(sleep 1)))
+print(waits(lambda: $&(sleep 1).wait()), waits(lambda: list($|(sleep 1))))
+";
+    ok("handler", code, "True True\nFalse False\n");
+}
+
 /// A script's background commands are collected once they end: none stays a zombie.
 #[test]
 fn background_commands_are_collected() {
     let code = r#"
 import os, time
 for _ in range(3):
-    $(true &)
+    $&(true)
 time.sleep(0.5)
 $(true)
 zombies = 0
@@ -948,6 +1080,72 @@ for p in os.listdir("/proc"):
 print(zombies)
 "#;
     ok("reap", code, "0\n");
+}
+
+/// Commands of every kind leave nothing behind: no memory, to the byte, no open file, no process.
+#[test]
+fn nothing_grows() {
+    let script = r#"
+import ctypes, gc, os, sys, time
+class Info(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_size_t) for name in "a b c d mapped e f used g h".split()]
+mallinfo = ctypes.CDLL(None).mallinfo2
+mallinfo.restype = Info
+open("f", "w").write("a\nb\n")
+names = ["a b"] * 20
+def state_after(times):
+    for _ in range(times):
+        try:
+            KIND
+        except Exception:
+            pass
+    time.sleep(0.03)
+    $ true
+    gc.collect()
+    children = open(f"/proc/self/task/{os.getpid()}/children").read().split()
+    memory = mallinfo()
+    return memory.used + memory.mapped, sys.getallocatedblocks(), len(os.listdir("/proc/self/fd")), len(children)
+state_after(60)
+states = [state_after(60) for _ in range(4)]
+grown = [[b - a for a, b in zip(*two)] for two in zip(states, states[1:])]
+# What grows once isn't a leak: a leak shows each time.
+bytes, objects, files, children = map(min, zip(*grown))
+if bytes >= 16 * 60 or objects >= 60 or files > 0 or children > 0:
+    exit(f"{grown}")
+"#;
+    let kinds = [
+        "x = $(echo a | cat)",
+        "x = $(cat <<< @('x' * 100_000))",
+        "x = $(echo @names @(n for n in names) x@(1)y ${HOME} ~ *)",
+        "x = $*(cat f)",
+        "x = $?(false)",
+        "x = $!(sh -c 'echo a; echo b >&2; exit 3')",
+        "$&(true).wait()",
+        "$&(true)",
+        "$&(sleep 9).kill()",
+        "for line in $|(cat f): pass",
+        "for line in $|(yes): break",
+        "x = $|(cat f)",
+        "$| cat f > g",
+        "$ cat < f > g 2>> h",
+        "${X} = 'a' * 1000; ${X} += 'b'; ${X} = None",
+        "$ cd .",
+        "$(false)",
+        "$(nosuch)",
+        "$(cat f | nosuch | cat)",
+        "$(cat < nosuch)",
+        "$(echo *.nosuch)",
+        "$(echo ${NOSUCH})",
+        "$(echo @(1 / 0))",
+    ];
+    std::thread::scope(|s| {
+        for (i, kind) in kinds.into_iter().enumerate() {
+            s.spawn(move || {
+                let o = prsh(&format!("grows/{i}"), &script.replace("KIND", kind));
+                assert_eq!(o.code, 0, "{kind}: {}", o.err);
+            });
+        }
+    });
 }
 
 /// `$?(...)`: success as `True` or `False`, the output on the terminal.
@@ -982,12 +1180,86 @@ except KeyboardInterrupt:
     );
 }
 
-/// `$(cmd &)` gives the job: its pid, whether it runs, `wait()` and `kill()`.
+/// `$*(...)`: the lines of the output, in a list, as Python's `splitlines` cuts them.
+#[test]
+fn a_list_of_lines() {
+    let code = r#"
+# Also at a lone "\r", a form feed or a vertical tab. Blank lines stay, but at the end.
+print($*(printf 'a b\n\nc\r\n d\re\ff\vg\n\n'), $*(printf 'x\nno newline'))
+print($*(true), $*echo, $*(cd /))
+print($*(seq 9)[-2:], sorted($*(printf 'b\na\n')), len($*(seq 300 | grep 1)))
+# Each line is one argument, whatever is in it.
+$(printf '[%s]' @($*(printf 'a b\n\n*\n')))
+print()
+$(printf %s @($*(printf 'a\377b\n')) | od -An -tx1)
+# The command has ended before the loop starts: a failure raises first.
+try:
+    for line in $*(sh -c 'echo a; exit 3'):
+        print("not reached")
+except ShellError as e:
+    print("failed", e.code, repr(e.out))
+$*(echo not shown)
+"#;
+    ok(
+        "lines",
+        code,
+        "['a b', '', 'c', ' d', 'e', 'f', 'g'] ['x', 'no newline']\n[] [] []\n\
+         ['8', '9'] ['a', 'b'] 138\n[a b][][*]\n 61 ff 62\nfailed 3 'a'\n",
+    );
+}
+
+/// `$!(...)`: the output, the errors and the exit code, also of a command that fails. It is true
+/// when the command succeeded.
+#[test]
+fn a_whole_result() {
+    let code = r#"
+r = $!(sh -c 'echo out; echo err >&2; echo; exit 3')
+print(r, bool(r))
+if $!(printf 'a\nb\n'): print($!(printf 'a\nb\n'))
+if not $!false: print($!(sh -c 'kill -9 $$').code)
+# The errors of each command of a pipeline, and the first failure.
+print($!(sh -c 'echo 1 >&2; echo a' | sh -c 'cat; echo 2 >&2; exit 4' | cat))
+print($!(yes | head -1))
+# Redirected errors go where they are sent.
+print($!(sh -c 'echo a; echo b >&2' 2>&1), $!(sh -c 'echo b >&2' 2> f), open("f").read())
+# As many errors as output: neither waits for the other to be read.
+r = $!(sh -c 'head -c 1000000 /dev/zero >&2; head -c 1000000 /dev/zero')
+print(len(r.out), len(r.err), $!(printf '\377').out == "\udcff")
+# What a script writes to /dev/stderr comes with the rest, in order.
+print($!(sh -c 'echo 1 >&2; echo 2 > /dev/stderr; echo 3 >&2').err.split())
+# A process that it leaves behind isn't waited for.
+r = $!(sh -c 'sleep 30 > /dev/null & echo $!')
+$(kill @(r.out))
+# prsh's own commands.
+print($!(cd /nowhere), $!(cd /))
+# What stops the command from running still raises, and so does Ctrl-C.
+for command in "nosuchcommand", "echo $(sh -c 'exit 5')", "cat < missing", "jobs | cat":
+    try:
+        exec(__prsh_compile__(f"$!({command})", "x"))
+    except ShellError as e:
+        print(e.code)
+try:
+    $!(sh -c 'kill -INT $$')
+except KeyboardInterrupt:
+    print("interrupted")
+"#;
+    let o = prsh("result", code);
+    let expected = "Result(out='out', err='err', code=3) False\n\
+                    Result(out='a\\nb', err='', code=0)\n137\n\
+                    Result(out='a', err='1\\n2', code=4)\nResult(out='y', err='', code=0)\n\
+                    Result(out='a\\nb', err='', code=0) Result(out='', err='', code=0) b\n\n\
+                    1000000 1000000 True\n['1', '2', '3']\n\
+                    Result(out='', err='cd: /nowhere: No such file or directory', code=1) \
+                    Result(out='', err='', code=0)\n127\n5\n1\n1\ninterrupted\n";
+    assert_eq!((o.out.as_str(), o.err.as_str(), o.code), (expected, "", 0));
+}
+
+/// `$&(cmd)` gives the job: its pid, whether it runs, `wait()` and `kill()`.
 #[test]
 fn background_jobs() {
     let code = r#"
 import os, signal, threading, time
-j = $(sh -c 'echo $$ > pid; exit 3' &)
+j = $&(sh -c 'echo $$ > pid; exit 3')
 time.sleep(0.3)
 $(true)  # collects it: its status is kept for wait()
 print(j.running, open("pid").read().strip() == str(j.pid), repr(j) == f"<job {j.pid}>")
@@ -997,18 +1269,18 @@ for _ in range(2):
     except ShellError as e:
         print("failed", e.code, e.cmd)
 # A pipeline's pid is its last command's.
-j = $(sleep 0.3 | sh -c 'echo $$ > pid' &)
+j = $&(sleep 0.3 | sh -c 'echo $$ > pid')
 print(j.running)
 j.wait()
 print(j.running, open("pid").read().strip() == str(j.pid))
 # kill() stops every command, also one that is stopped.
-j = $(sleep 30 | sleep 31 &)
+j = $&(sleep 30 | sleep 31)
 j.kill()
 try:
     j.wait()
 except ShellError as e:
     print("killed", e.code)
-j = $(sleep 30 &)
+j = $&(sleep 30)
 os.kill(j.pid, signal.SIGSTOP)
 while open(f"/proc/{j.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "T":
     time.sleep(0.01)
@@ -1018,7 +1290,7 @@ try:
 except ShellError as e:
     print("killed", e.code)
 # Ctrl-C stops wait(), not the job.
-j = $(sleep 30 &)
+j = $&(sleep 30)
 threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
 try:
     j.wait()
@@ -1026,7 +1298,7 @@ except KeyboardInterrupt:
     print("interrupted", j.running)
 j.kill()
 # Several at once.
-jobs = [$(sh -c @("exit " + str(n)) &) for n in [0, 0, 2]]
+jobs = [$&(sh -c @("exit " + str(n))) for n in [0, 0, 2]]
 codes = []
 for job in jobs:
     try:
@@ -1046,56 +1318,297 @@ print(codes)
     );
 }
 
-/// `$(cmd |)` gives its output's lines as they come, and never outlives its loop.
+/// What prsh still runs ends before it, however prsh ends, but not what a finished command left
+/// behind. After `kill -9`, the kernel ends the jobs, and no more.
+#[test]
+fn jobs_end_with_prsh() {
+    let front = "$ sh -c 'echo $$ > front; exec sleep 30'";
+    let stream = "for line in $|(sh -c 'echo $$ > front; exec sleep 30'): pass";
+    let crash = "resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, 1 << 20))\n\
+                 __prsh_compile__('$(echo ' * 100_000, 'deep')";
+    let told = "prsh: background jobs that end with it: 5 (job.wait() waits for one, setsid -f keeps \
+                a program running)\n";
+    let stay = "detached behind";
+    let killed = "child orphan session python thread detached behind";
+    std::thread::scope(|s| {
+        for (end, signal, how, errors, left) in [
+            ("", 0, 0, told, stay),
+            ("$ exit 3", 0, 3, told, stay),
+            ("os.kill(os.getpid(), 2)", 0, -2, "", stay), // Ctrl-C
+            (crash, 0, -libc::SIGSEGV, "", stay),
+            (front, libc::SIGTERM, -libc::SIGTERM, "", stay),
+            (front, libc::SIGHUP, -libc::SIGHUP, "", stay),
+            (front, libc::SIGQUIT, -libc::SIGQUIT, "", stay),
+            (stream, libc::SIGTERM, -libc::SIGTERM, "", stay),
+            (stream, libc::SIGKILL, -libc::SIGKILL, "", killed),
+            (
+                front,
+                libc::SIGKILL,
+                -libc::SIGKILL,
+                "",
+                &format!("front {killed}"),
+            ),
+        ] {
+            let left = left.to_string();
+            s.spawn(move || {
+                let found = ending(end, signal);
+                assert_eq!(found, (how, errors.into(), left), "{end} {signal}");
+            });
+        }
+    });
+}
+
+/// Starts processes of all kinds, then runs `end`, and sends prsh a signal once `front` is there.
+/// Gives prsh's exit code (or minus the signal that ended it), its errors, and what still runs.
+fn ending(end: &str, signal: i32) -> (i32, String, String) {
+    // Each writes its pid in a file. A job that takes SIGHUP for something else, as servers do.
+    // What jobs started, also with a parent that has ended, or in a session of its own. What Python
+    // started: one ends only once prsh's files are closed. The job of a thread. Two that stay.
+    let start = r#"
+import os, resource, subprocess, threading, time
+run = "echo $$ > {}; exec sleep 30".format
+$& sh -c @("trap '' HUP; " + run("job"))
+$& sh -c 'sleep 30 & echo $! > child; wait'
+$& sh -c 'sh -c "sleep 30 & echo \$! > orphan"; exec sleep 30'
+$& sh -c @(f"setsid sh -c '{run('session')}' & wait")
+subprocess.Popen(["sh", "-c", run("python")])
+reads = subprocess.Popen(["sh", "-c", "trap '' TERM; echo $$ > reads; cat"], stdin=subprocess.PIPE)
+os.dup2(reads.stdin.fileno(), 100, inheritable=False)  # Python doesn't close this one
+def work():
+    $& sh -c @(run("thread"))
+    time.sleep(30)
+threading.Thread(target=work, daemon=True).start()
+$ setsid -f sh -c @(run("detached"))
+$ sh -c 'sleep 30 & echo $! > behind'
+for name in "job child orphan session python reads thread detached behind".split():
+    while not (os.path.exists(name) and os.path.getsize(name)): time.sleep(0.01)
+"#;
+    let name = format!("jobs_end/{}{signal}", end.len());
+    let d = dir_with(&name, &[("s.prsh", &format!("{start}{end}\n"))]);
+    // Not a pipe: what stays would keep it open.
+    let errors = std::fs::File::create(d.join("errors")).unwrap();
+    let mut c = command(&d, &["s.prsh"]);
+    c.process_group(0); // as a shell starts it: `behind` is in that group too
+    let time = Instant::now();
+    let mut child = c.stdout(Stdio::null()).stderr(errors).spawn().unwrap();
+    if signal != 0 {
+        pid_in(&d, "front");
+        let pid = child.id() as i32;
+        unsafe { libc::kill(pid, signal) };
+        // Another signal right after, as systemd's SIGHUP, changes nothing.
+        let args = format!("/proc/{pid}/cmdline");
+        while std::fs::read_to_string(&args).unwrap().contains("s.prsh") {}
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+    }
+    let how = child.wait().unwrap();
+    assert!(time.elapsed().as_secs() < 9, "slow: {end} {signal}");
+    if signal == libc::SIGKILL {
+        std::thread::sleep(Duration::from_millis(500)); // else prsh is the last to end
+    }
+    let names = "job front child orphan session python reads thread detached behind".split(' ');
+    let mut left = Vec::new();
+    for name in names.filter(|name| d.join(name).exists()) {
+        let pid = pid_in(&d, name);
+        if runs(pid) {
+            left.push(name);
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    let how = how.code().unwrap_or_else(|| -how.signal().unwrap());
+    let errors = std::fs::read_to_string(d.join("errors")).unwrap();
+    (how, errors, left.join(" "))
+}
+
+/// What a process writes in a file, once a line is there.
+fn text_in(d: &Path, name: &str) -> String {
+    for _ in 0..1000 {
+        if let Ok(text) = std::fs::read_to_string(d.join(name))
+            && text.ends_with('\n')
+        {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no {name}");
+}
+
+fn pid_in(d: &Path, name: &str) -> i32 {
+    text_in(d, name).trim().parse().unwrap()
+}
+
+/// Whether a process still runs: not one that waits for its status to be collected (`Z`).
+fn runs(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z"))
+}
+
+/// A job that refuses to end is told once, and killed after 10 s, whatever signals prsh gets
+/// meanwhile. So is what it started, also when its parent has ended. Nothing is said of a job that
+/// `kill()` has told. One that prsh may not signal, such as another user's, stays.
+#[test]
+fn a_job_that_refuses_to_end() {
+    let refuses = "exec 2> errors\ntrap 'echo told >> told' TERM HUP\necho $$ > job\n\
+                   while :; do sleep 0.1; done\n";
+    let start = "import os, time\n\
+                 def wait(name):\n    while not os.path.exists(name): time.sleep(0.01)\n";
+    let job = "job = $& sh refuses\nwait('job')\n";
+    let orphan = "$& sh -c 'sh -c \"sh refuses &\"; echo > gone; exec sleep 30'\n\
+                  wait('job')\nwait('gone')\n";
+    let told = "prsh: background jobs that end with it: 1 (job.wait() waits for one, setsid -f keeps \
+                a program running)\n";
+    std::thread::scope(|s| {
+        for (name, job, end, code, errors) in [
+            ("over", job, "", 0, told),
+            ("killed", job, "job.kill()", 0, ""),
+            ("signal", job, "os.kill(os.getpid(), 15)", 128 + 15, ""),
+            ("orphan", orphan, "", 0, told),
+        ] {
+            s.spawn(move || {
+                let d = dir_with(&format!("refuses/{name}"), &[("refuses", refuses)]);
+                let time = Instant::now();
+                let mut c = command(&d, &["-c", &format!("{start}{job}{end}")]);
+                let child = c.stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+                let mut child = child.unwrap();
+                text_in(&d, "told");
+                std::thread::sleep(Duration::from_millis(500));
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+                    unsafe { libc::kill(child.id() as i32, signal) };
+                }
+                let how = child.wait().unwrap();
+                let how = how.code().unwrap_or_else(|| 128 + how.signal().unwrap());
+                let job = pid_in(&d, "job");
+                assert!(
+                    !runs(job) || unsafe { libc::kill(job, libc::SIGKILL) } < 0,
+                    "{name}"
+                );
+                assert!((10..14).contains(&time.elapsed().as_secs()), "{name}");
+                assert_eq!(text_in(&d, "told"), "told\n", "{name}");
+                let mut said = String::new();
+                child.stderr.unwrap().read_to_string(&mut said).unwrap();
+                assert_eq!((how, said.as_str()), (code, errors), "{name}");
+            });
+        }
+        s.spawn(|| {
+            let mut c = Command::new("timeout");
+            c.args("20 strace -qqq -o trace -e inject=kill:error=EPERM".split(' '));
+            c.args([env!("CARGO_BIN_EXE_prsh"), "-c", "$& sleep 30"]);
+            let d = dir("refuses/user");
+            let o = output(c.current_dir(&d).env("HOME", &d));
+            assert_eq!((o.code, o.err.as_str()), (0, told));
+        });
+    });
+}
+
+/// What doesn't end a job: a forked process that ends, the thread that started it, a signal that
+/// doesn't end prsh, such as SIGHUP under `nohup`. Nothing is said of one that `kill()` has ended,
+/// even if it takes its time.
+#[test]
+fn jobs_that_do_not_end_yet() {
+    let code = "
+import os, signal, threading, time
+jobs = [$&(sh -c 'trap \"sleep 0.3; exit\" TERM; sleep 30 & wait')]
+for end in (lambda: exit(0)), (lambda: os.kill(os.getpid(), signal.SIGTERM)):
+    child = os.fork()
+    if child == 0:
+        end()
+    print(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+thread = threading.Thread(target=lambda: jobs.append($&(sleep 30)))
+thread.start()
+thread.join()
+for name in 'SIGHUP SIGCHLD SIGCONT SIGURG SIGWINCH'.split():
+    os.kill(os.getpid(), getattr(signal, name))
+time.sleep(0.2)
+print([job.running for job in jobs])
+for job in jobs: job.kill()
+";
+    let d = dir("jobs_stay");
+    let mut c = Command::new("nohup");
+    c.args([env!("CARGO_BIN_EXE_prsh"), "-c", code]);
+    let o = output(c.current_dir(&d).env("HOME", &d).stdin(Stdio::null()));
+    assert_eq!(
+        (o.out.as_str(), o.err.as_str(), o.code),
+        ("0\n-15\n[True, True]\n", "", 0)
+    );
+}
+
+/// Without the files in `/proc` that prsh needs to end the rest, it ends at once, and the kernel
+/// ends the job.
+#[test]
+fn an_end_without_proc() {
+    for (end, code) in [("", 0), ("os.kill(os.getpid(), 15)", 128 + 15)] {
+        let d = dir("no_proc");
+        let mut c = Command::new("strace");
+        c.args("-qqq -o trace -e inject=execve,statx,openat:error=ENOENT".split(' '));
+        for path in ["self/exe", "thread-self/children", "self/task"] {
+            c.args(["-P", &format!("/proc/{path}")]);
+        }
+        c.args([env!("CARGO_BIN_EXE_prsh"), "-c"]);
+        c.arg(format!(
+            "import os\nprint($&(sleep 30).pid, flush=True)\n{end}"
+        ));
+        let time = Instant::now();
+        let o = output(c.current_dir(&d).env("HOME", &d));
+        let pid = o.out.trim().parse().unwrap();
+        while runs(pid) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            (o.code, time.elapsed().as_secs() < 5),
+            (code, true),
+            "{end}"
+        );
+    }
+}
+
+/// `$|(cmd)` gives its output's lines as they come, and never outlives its loop.
 #[test]
 fn streams() {
     let code = r#"
 import os, signal, threading, time
 # Without "\n" or "\r\n". A lone "\r" stays, blank lines too, and a last one without "\n".
-print([l for l in $(printf 'a\nb\r\nx\ry\n\n\nlast' |)])
+print([l for l in $|(printf 'a\nb\r\nx\ry\n\n\nlast')])
 # Each line as it comes.
 t = time.monotonic()
-for l in $(sh -c 'echo first; sleep 1; echo second' |):
+for l in $|(sh -c 'echo first; sleep 1; echo second'):
     print(l, time.monotonic() - t < 0.8)
 # Decoded as $(...) does: bytes that aren't UTF-8 survive.
-for l in $(printf 'a\377b\n' |):
+for l in $|(printf 'a\377b\n'):
     $(printf %s @l | od -An -tx1)
 # It starts at once.
-lines = $(sh -c 'touch started; echo x' |)
+lines = $|(sh -c 'touch started; echo x')
 time.sleep(0.3)
 print(os.path.exists("started"))
 # A failure raises after the last line, pipefail included.
 try:
-    for l in $(sh -c 'echo a; exit 3' |):
+    for l in $|(sh -c 'echo a; exit 3'):
         print(l)
 except ShellError as e:
     print("failed", e.code)
 try:
-    for l in $(false | echo b |):
+    for l in $|(false | echo b):
         print(l)
 except ShellError as e:
     print("failed", e.code, e.cmd)
 # Its stdin is empty, unless redirected.
-for l in $(cat |):
+for l in $|(cat):
     print("read", l)
-for l in $(cat < /dev/stdin |):
+for l in $|(cat < /dev/stdin):
     print("redirected", l)
 # Left early, it ends and is waited for: SIGTERM to each command of the pipeline.
-for l in $(sh -c 'trap "sleep 0.3; touch ended1; exit" TERM; echo a; while :; do sleep 0.1; done' | sh -c 'trap "sleep 0.3; touch ended2; exit" TERM; cat' |):
+for l in $|(sh -c 'trap "sleep 0.3; touch ended1; exit" TERM; echo a; while :; do sleep 0.1; done' | sh -c 'trap "sleep 0.3; touch ended2; exit" TERM; cat'):
     break
 print(os.path.exists("ended1"), os.path.exists("ended2"))
 # One that ignores SIGTERM ends at its next write.
 t = time.monotonic()
-for l in $(sh -c 'trap "" TERM; while :; do echo x; sleep 0.2; done' |):
+for l in $|(sh -c 'trap "" TERM; while :; do echo x; sleep 0.2; done'):
     break
 print("ignored", time.monotonic() - t < 1)
 # So does its value going away.
-lines = $(sh -c 'trap "touch ended3; exit" TERM; echo ready; while :; do sleep 0.1; done' |)
+lines = $|(sh -c 'trap "touch ended3; exit" TERM; echo ready; while :; do sleep 0.1; done')
 next(lines)
 lines = None
 print(os.path.exists("ended3"))
 # Ctrl-C while it waits for the end: the next call waits again, and raises if it failed.
-it = $(sh -c 'echo a; exec >&-; sleep 0.5; exit 4' |)
+it = $|(sh -c 'echo a; exec >&-; sleep 0.5; exit 4')
 next(it)
 threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
 try:
@@ -1106,12 +1619,12 @@ except KeyboardInterrupt:
     except ShellError as e:
         print("after Ctrl-C", e.code)
 # Any iterator's use, and nothing more after the end.
-it = $(printf 'a\nb\nc\n' |)
+it = $|(printf 'a\nb\nc\n')
 print(next(it), list(it), list(it))
 # Ctrl-C: KeyboardInterrupt, and the command is ended.
 threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
 try:
-    for l in $(sh -c 'trap "touch ended4; exit" TERM; echo a; while :; do sleep 0.1; done' |):
+    for l in $|(sh -c 'trap "touch ended4; exit" TERM; echo a; while :; do sleep 0.1; done'):
         pass
 except KeyboardInterrupt:
     print("interrupted", os.path.exists("ended4"))
@@ -1134,30 +1647,30 @@ except KeyboardInterrupt:
         "stream_last",
         "import os, signal, threading\n\
          threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()\n\
-         for l in $(sh -c 'trap \"\" TERM; echo a; sleep 1' |): break",
+         for l in $|(sh -c 'trap \"\" TERM; echo a; sleep 1'): break",
     );
     assert_eq!((o.err.as_str(), o.code), ("", 130));
-    fails("stream_alone", "$(ls |)", 1, "nothing reads its lines");
+    ok("stream_alone", "$| printf 'a\\nb\\n'", "a\nb\n"); // on the terminal, as `$`
     fails(
         "stream_cd",
-        "for l in $(cd / |): pass",
+        "for l in $|(cd /): pass",
         1,
         "cd can't be used in a pipeline",
     );
     fails(
         "stream_missing",
-        "for l in $(nosuchcmd |): pass",
+        "for l in $|(nosuchcmd): pass",
         127,
         "command not found",
     );
     let o = run_in(
         &dir("stream_trace"),
-        &["-x", "-c", "for l in $(echo hi | cat |): print(l)"],
+        &["-x", "-c", "for l in $|(echo hi | cat): print(l)"],
         "",
     );
     assert_eq!(
         (o.err.as_str(), o.out.as_str()),
-        ("+ echo hi | cat |\n", "hi\n")
+        ("+ echo hi | cat\n", "hi\n")
     );
 }
 
@@ -1176,7 +1689,7 @@ try:
     $(false | true)
 except ShellError as e:
     print("pipefail", e.code, e.cmd)
-for cmd in (["nosuchcmd_xyz"], ["./nosuch"], ["./f"], ["sh", "-c", "kill -9 $$"], ["cd", "nope"], ["ls", "x" * 3_000_000]):
+for cmd in (["nosuchcmd_xyz"], ["HOME"], ["./nosuch"], ["./f"], ["sh", "-c", "kill -9 $$"], ["cd", "nope"], ["ls", "x" * 3_000_000]):
     try:
         $(@cmd)
     except ShellError as e:
@@ -1192,6 +1705,7 @@ except ShellError as e:
                     3 'partial'\n\
                     pipefail 1 ['false']\n\
                     127 command not found: nosuchcmd_xyz\n\
+                    127 command not found: HOME (the variable is ${HOME})\n\
                     127 command not found: ./nosuch\n\
                     126 ./f: Permission denied\n\
                     137 sh -c 'kill -9 $$' was killed by signal 9 (Killed)\n\
@@ -1224,6 +1738,29 @@ fn exit_codes() {
         "try:\n    $(sh -c 'kill -INT $$')\nexcept KeyboardInterrupt:\n    print('caught')",
     );
     assert_eq!((o.out.as_str(), o.code), ("caught\n", 0));
+}
+
+/// A folder of `PATH` that prsh may not open (root's, after `su`) says nothing of a command: it is
+/// "not found" when no other folder has it, as in bash. A path in it, or a program that is there but
+/// can't run, is denied.
+#[test]
+fn a_private_folder_in_path() {
+    let d = dir_with("private_path", &[("private/x", ""), ("open/plain", "")]);
+    let access = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(d.join("private"), mode).unwrap();
+    };
+    let code = "for name in ['nosuch', 'private/x', 'plain']:
+    try: $ @name
+    except ShellError as e: print(e.code, e)";
+    let path = format!("private:open:{}", std::env::var("PATH").unwrap());
+    access(0o000);
+    let o = output(command(&d, &["-c", code]).env("PATH", path));
+    access(0o700);
+    let expected = "127 command not found: nosuch\n\
+                    126 private/x: Permission denied\n\
+                    126 plain: Permission denied\n";
+    assert_eq!(o.out, expected, "{}", o.err);
 }
 
 /// `sys.excepthook` shows an uncaught error, as in Python. The exit code stays the error's.
@@ -1275,7 +1812,7 @@ fn a_reader_gone_at_exit() {
 #[test]
 fn an_open_stream_ends_with_the_script() {
     let d = dir("open_stream");
-    let code = "lines = $(sh -c 'echo $$; exec sleep 30' |)\nprint(next(lines))";
+    let code = "lines = $|(sh -c 'echo $$; exec sleep 30')\nprint(next(lines))";
     let o = run_in(&d, &["-c", code], "");
     let pid = o.out.trim();
     assert!(pid.parse::<u32>().is_ok(), "{}", o.err);
@@ -1325,20 +1862,29 @@ fn syntax_errors_show_the_users_line() {
         ("$(make && run)", "&& is not supported"),
         ("$(a || b)", "|| is not supported"),
         ("$(cat << EOF)", "<< is not supported"),
-        ("$ ls", "expected a command after $"),
+        ("$ ls; pwd", "    $ ls; pwd\n        ^"),
+        ("x = $", "expected a name, a ( or a space after $\n"),
+        ("$?./run", "expected a name, a ( or a space after $?\n"),
+        ("print($ ls)", "unexpected ) (quote it, or"),
+        (
+            "if $? true: pass",
+            "expected ':' (put the command in brackets when more follows it)\n",
+        ),
+        ("if $?(true)\n    pass", "expected ':'\n"),
+        ("$ ls &> f", "&> is not supported: write > file 2>&1\n"),
+        ("$ diff <(ls) f", "<(...) is not supported: write to a file"),
+        ("$ tee >(cat)", ">(...) is not supported: write to a file"),
+        ("$ echo x`date`", "`...` is not supported: write $(...)\n"),
+        (
+            "$ cut -d$'\\t' f",
+            "$'...' is not supported: write @('...')\n",
+        ),
+        ("$ ls |", "missing command"),
         ("$()", "empty command"),
+        ("$(sleep 1 &)", "in the background, start it with $&"),
         (
-            "$?(sleep 1 &)",
-            "$? waits for the command: it can't end with &",
-        ),
-        ("$? ls", "expected a command after $? (use $?(...)"),
-        (
-            "$(echo $?)",
-            "$? is only for Python code, as in `if $?(cmd):`",
-        ),
-        (
-            "$(echo $(sleep 1 &))",
-            "a command inside another can't end with &",
+            "for l in $(ls |): pass",
+            "for its lines as they come, start it with $|",
         ),
         ("$(echo 'open)", "missing ' to close"),
         ("$(echo (a))", "unexpected ( (quote it)"),
@@ -1423,28 +1969,39 @@ try:
 except ShellError as e:
     print(e)
 try:
-    $(cd sub &)
+    $&(cd sub)
 except ShellError as e:
     print(e, os.getcwd() == ${HOME})
 try:
     $jobs
 except ShellError as e:
     print(e)
-$(sleep 0.1 &)
+$&(sleep 0.1)
 "#;
     let o = run_in(&d, &["-c", code], "");
     assert_eq!(o.code, 0, "{}", o.err);
     // No `[1] <pid>` for the background command: job numbers are for the interactive shell.
     assert_eq!(
         o.out,
-        "sub True True\nTrue\nTrue\ncd can't be used in a pipeline, be redirected, or end with & or |\ncd can't be used in a pipeline, be redirected, or end with & or | True\njobs: no job control outside the interactive shell\n"
+        "sub True True\nTrue\nTrue\ncd can't be used in a pipeline, be redirected, or with $| or $&\ncd can't be used in a pipeline, be redirected, or with $| or $& True\njobs: no job control outside the interactive shell\n"
     );
-    let cant = "cd can't be used in a pipeline, be redirected, or end with & or |";
+    let cant = "cd can't be used in a pipeline, be redirected, or with $| or $&";
     fails("cd_second", "$(true | cd /)", 1, cant);
     fails("cd_redirected", "$(cd / > f)", 1, cant);
     fails("cd_two", "$(cd a b)", 1, "cd: too many arguments");
     let nowhere = "${OLDPWD} = None\n$(cd -)";
     fails("cd_nowhere", nowhere, 1, "cd: OLDPWD is not set");
+}
+
+/// `cd ..` goes to the folder that holds the current one, as Python's `os.chdir`. After a link, bash
+/// goes back to where the link is.
+#[test]
+fn cd_through_a_link() {
+    let d = dir_with("cd_link", &[("real/deep/f", "")]);
+    symlink("real/deep", d.join("link")).unwrap();
+    let code = "$ cd link\nprint(${PWD}.endswith('/real/deep'))\n$ cd ..\n$ ls";
+    let o = run_in(&d, &["-c", code], "");
+    assert_eq!((o.out.as_str(), o.err.as_str()), ("True\ndeep\n", ""));
 }
 
 #[test]
@@ -1561,14 +2118,14 @@ fn files_from_windows() {
 #[test]
 fn trace() {
     let d = dir_with("trace", &[("a.txt", ""), ("b.txt", "")]);
-    // Each command after expansion, quoted where needed, with its pipes, redirections and `&`;
-    // a nested command first, since it runs first. Builtins too.
+    // Each command after expansion, quoted where needed, with its pipes and redirections. A nested
+    // command first, since it runs first. Builtins too.
     let script = "msg = \"it's done\"
 $(echo @msg)
 $(ls *.txt | grep a > out.txt 2>&1)
 x = $(tr a-z A-Z < out.txt 2>> err.txt)
 $(cat >> out.txt 2> err.txt <<< @x)
-$(echo $(echo in) '' ~ a=1,b:2+3%./x_y-z &)
+$&(echo $(echo in) '' ~ a=1,b:2+3%./x_y-z).wait()
 $(cd .)";
     let o = run_in(&d, &["-x", "-c", script], "");
     let home = d.to_string_lossy();
@@ -1581,7 +2138,7 @@ $(cd .)";
 + tr a-z A-Z < out.txt 2>> err.txt
 + cat >> out.txt 2> err.txt <<< A.TXT
 + echo in
-+ echo in '' {home} a=1,b:2+3%./x_y-z &
++ echo in '' {home} a=1,b:2+3%./x_y-z
 + cd .
 "
             ),
@@ -1610,6 +2167,28 @@ $(cd .)";
     assert_eq!(both, "py\n+ echo sh\nsh\n");
     // Without `-x`, nothing.
     assert_eq!(prsh("trace_off", "$(echo off)").err, "");
+}
+
+/// What `-x` prints, run again, is the same command, whatever its words. `SEED=2 cargo test random`
+/// tries others.
+#[test]
+fn random_traced_commands() {
+    let script = r##"
+import random
+some = random.Random(int(${1}))
+characters = " '\"\\$@{}()[]*?~#;&|<>\n=!`^%aé-./1😀"
+def word():
+    return "".join(some.choice(characters) for _ in range(some.randrange(7)))
+for _ in range(300):
+    $ sh -c 'cat; printf "<%s>" "$@"' sh @(word() for _ in range(3)) <<< @(word()) | cat
+"##;
+    let d = dir_with("traced", &[("s.prsh", script)]);
+    let seed = std::env::var("SEED").unwrap_or("1".into());
+    let first = run_in(&d, &["-x", "s.prsh", &seed], "");
+    let again = format!("\n{}", first.err).replace("\n+ ", "\n$ ");
+    std::fs::write(d.join("again.prsh"), again).unwrap();
+    assert!(first.code == 0 && first.err.lines().count() >= 300);
+    assert_eq!(first, run_in(&d, &["-x", "again.prsh"], ""));
 }
 
 #[test]
@@ -1651,6 +2230,37 @@ fn prsh_modules() {
     );
 }
 
+/// `importlib.reload` takes a module as it is now, and its tracebacks show the new lines.
+#[test]
+fn reloading_a_module() {
+    let code = "\
+import importlib, traceback
+open('m.prsh', 'w').write('def f(): return $(echo old)')
+import m; print(m.f())
+open('m.prsh', 'w').write('def f(): return $(echo new)\\ndef g():\\n    $ false')
+importlib.reload(m); print(m.f())
+try: m.g()
+except ShellError: print(traceback.format_exc())
+";
+    let o = prsh("reload", code);
+    assert!(o.out.starts_with("old\nnew\n"), "{o:?}");
+    assert!(o.out.contains("line 3, in g\n    $ false\n"), "{o:?}");
+}
+
+/// Python's debugger shows a script's own lines, and steps over commands.
+#[test]
+fn the_debugger() {
+    let script = "x = $(echo in)\nbreakpoint()\ny = $(echo out)\nprint(x, y)\n";
+    let d = dir_with("debugger", &[("s.prsh", script)]);
+    let o = run_in(&d, &["s.prsh"], "p x\nnext\nnext\np y\ncontinue\n");
+    assert_eq!((o.err.as_str(), o.code), ("", 0), "{o:?}");
+    let mut left = o.out.as_str();
+    for line in ["'in'\n", "-> y = $(echo out)\n", "'out'\n", "in out\n"] {
+        let at = left.find(line).unwrap_or_else(|| panic!("{line:?}: {o:?}"));
+        left = &left[at + line.len()..];
+    }
+}
+
 #[test]
 fn check_and_translate() {
     let files = [
@@ -1672,7 +2282,7 @@ fn check_and_translate() {
     let o = run_in(&d, &["--translate", "ok.prsh"], "");
     assert_eq!(
         o.out,
-        "for s in ['a']:\n    __prsh_sh__(0, \"touch @s\", s)\n"
+        "for s in ['a']:\n    __prsh_sh__(\"\", \"touch @s\", s)\n"
     );
     assert_eq!(run_in(&d, &["--check"], "").code, 2);
 }
@@ -1809,12 +2419,12 @@ def work(n):
         assert $(echo @text) == text
         assert $(printf '%s\n' @text b | grep b | tr b x) == "x"
         assert $(cat <<< @(text * 9000)) == text * 9000
-        assert [line for line in $(seq 300 |)] == [str(k) for k in range(1, 301)]
-        for line in $(yes @text |):
+        assert [line for line in $|(seq 300)] == [str(k) for k in range(1, 301)]
+        for line in $|(yes @text):
             assert line == text
             break
         assert $?(test @i -lt 6) == (i < 6)
-        job = $(true &)
+        job = $&(true)
         job.wait()
         assert not job.running
         try:
@@ -1842,7 +2452,7 @@ fn failing_jobs_in_threads() {
     let code = "
 from concurrent.futures import ThreadPoolExecutor
 def run(n):
-    job = $(sh -c 'exit 3' &)
+    job = $&(sh -c 'exit 3')
     try:
         job.wait()
     except ShellError as e:
@@ -1862,7 +2472,7 @@ with ThreadPoolExecutor(8) as pool:
 fn a_failing_job_looked_at_by_another_thread() {
     let code = "
 import threading
-job = $(sh -c 'sleep 0.2; exit 3' &)
+job = $&(sh -c 'sleep 0.2; exit 3')
 threading.Timer(0.5, lambda: print(job.running)).start()
 try:
     job.wait()
@@ -1895,7 +2505,7 @@ except KeyboardInterrupt:
 /// A script's background command doesn't read what the script does, as in bash.
 #[test]
 fn stdin_of_a_background_command() {
-    let code = "job = $(cat &)\njob.wait()\nprint(input())";
+    let code = "job = $&(cat)\njob.wait()\nprint(input())";
     let o = run_in(&dir("background_stdin"), &["-c", code], "mine\n");
     assert_eq!((o.out.as_str(), o.code), ("mine\n", 0), "{}", o.err);
 }
@@ -1946,7 +2556,7 @@ fn a_folder_that_is_not_utf8() {
 #[test]
 fn a_line_too_big_for_memory() {
     let code = "import resource\nresource.setrlimit(resource.RLIMIT_AS, (400 << 20, -1))\n\
-                for line in $(cat /dev/zero |): print(line)";
+                for line in $|(cat /dev/zero): print(line)";
     fails("big_line", code, 1, "MemoryError: out of memory");
 }
 
@@ -1986,7 +2596,7 @@ fn a_missing_interpreter_on_the_path() {
 #[test]
 fn a_job_ended_by_sigint() {
     let code = "
-job = $(sleep 30 &)
+job = $&(sleep 30)
 $(kill -INT @(job.pid))
 try:
     job.wait()

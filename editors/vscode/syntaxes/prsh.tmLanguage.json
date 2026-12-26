@@ -1,16 +1,28 @@
 {
-  "$comment": "Python, plus prsh's `$` and `@` (README: The rules). The prsh rules are injected so they also apply inside Python's brackets, but not in strings, comments, f-strings (prsh leaves those alone) or shell text.",
+  "$comment": "Python, plus prsh's `$` and `@` (README: The language). The prsh rules are injected so they also apply inside Python's brackets, but not in strings, comments, f-strings (prsh leaves those alone) or commands, which have their own.",
   "name": "prsh",
   "scopeName": "source.prsh",
   "patterns": [{ "include": "source.python" }],
   "injections": {
     "L:source.prsh -string -comment -meta.fstring -(meta.embedded.shell.prsh -meta.embedded.python.prsh)": {
-      "patterns": [{ "include": "#env" }, { "include": "#command" }, { "include": "#py-word" }]
+      "patterns": [
+        { "include": "#env" },
+        { "include": "#command" },
+        {
+          "$comment": "After a space, the rest of the line.",
+          "name": "meta.embedded.shell.prsh",
+          "begin": "\\$[*?!|&]? ",
+          "end": "$",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.prsh" } },
+          "patterns": [{ "name": "invalid.illegal.prsh", "match": "\\)" }, { "include": "#shell" }]
+        },
+        { "name": "invalid.illegal.prsh", "match": "\\$[*?!|&]?" }
+      ]
     }
   },
   "repository": {
     "env": {
-      "match": "(\\$\\{)([0-9]+|[A-Za-z_\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}]*)(\\})",
+      "match": "(\\$\\{)([0-9]+|[\\p{L}_]\\w*)(\\})",
       "captures": {
         "1": { "name": "punctuation.definition.variable.begin.prsh" },
         "2": { "name": "variable.other.environment.prsh" },
@@ -18,49 +30,48 @@
       }
     },
     "command": {
-      "name": "meta.embedded.shell.prsh",
-      "begin": "\\$\\??\\(",
-      "end": "\\)",
-      "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.prsh" } },
-      "endCaptures": { "0": { "name": "punctuation.section.embedded.end.prsh" } },
-      "patterns": [{ "include": "#shell" }]
-    },
-    "py-word": {
-      "$comment": "`$word` (or `$?word`) in Python: ends at a space or one of ()[]{},:;'\"#|&<>, or before a method call.",
-      "match": "(\\$\\??)((?:[^\\s|&;<>()\\[\\]{},:'\"#.]|\\.(?![\\w\\x{80}-\\x{10FFFF}]*\\())+)",
-      "captures": {
-        "1": { "name": "punctuation.section.embedded.begin.prsh" },
-        "2": { "name": "entity.name.function.prsh" }
-      }
-    },
-    "shell": {
+      "$comment": "In brackets, or a name.",
       "patterns": [
         {
-          "$comment": "Inside a word, only $(...), ${NAME} and @(...) are special.",
-          "match": "(?<=[^\\s|&;<>(])(?:[~#]|\\$(?![({])|@(?!\\())"
+          "name": "meta.embedded.shell.prsh",
+          "begin": "\\$[*?!|&]?\\(",
+          "end": "\\)",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.prsh" } },
+          "endCaptures": { "0": { "name": "punctuation.section.embedded.end.prsh" } },
+          "patterns": [{ "include": "#shell" }]
         },
-        { "name": "comment.line.number-sign.prsh", "match": "#.*$" },
-        { "name": "keyword.operator.redirect.prsh", "match": "(?<![^\\s|&;<>(])2>&1(?![^\\s|&;<>()])" },
-        { "name": "invalid.illegal.prsh", "match": "\\|\\||&&|;|<<(?!<)|\\d*>&|\\(|(?<![^\\s|&;<>(])\\$\\?" },
-        { "name": "keyword.operator.redirect.prsh", "match": "(?<![^\\s|&;<>(])[12]>>?|<<<|>>|<|>" },
-        { "name": "keyword.operator.pipe.prsh", "match": "\\|" },
-        { "name": "keyword.operator.background.prsh", "match": "&" },
         {
-          "match": "(?:(?<=\\$\\()|(?<=\\$\\?\\()|(?<=\\|))\\s*([^\\s|&;<>()'\"\\\\$@#~](?:[^\\s|&;<>()'\"\\\\$@]|\\$(?![({])|@(?!\\())*)",
-          "captures": { "1": { "name": "entity.name.function.prsh" } }
-        },
-        { "include": "#env" },
-        { "include": "#command" },
-        {
-          "$comment": "`$word` in a command: ends at a space, one of ()|&;<> or a quote.",
-          "match": "(\\$)([^\\s|&;<>()'\"]+)",
+          "match": "(\\$[*?!|&]?)([\\p{L}_]\\w*)",
           "captures": {
             "1": { "name": "punctuation.section.embedded.begin.prsh" },
             "2": { "name": "entity.name.function.prsh" }
           }
+        }
+      ]
+    },
+    "shell": {
+      "patterns": [
+        { "include": "#comment" },
+        { "name": "keyword.operator.redirect.prsh", "match": "(?<![^\\s|&;<>(])2>&1(?![^\\s|&;<>()])" },
+        { "name": "invalid.illegal.prsh", "match": "\\|\\||&&|;|<<(?!<)|\\d*>&|&|\\(|`|\\$(?=')" },
+        { "name": "keyword.operator.redirect.prsh", "match": "(?<![^\\s|&;<>(])[12]>>?|<<<|>>|<|>" },
+        {
+          "$comment": "At the end of a line, a `|` or a `\\` goes on with the next one.",
+          "begin": "\\|(?=\\s*(?:#.*)?$)",
+          "end": "([^\\s|&;<>()'\"\\\\$@#~][^\\s|&;<>()'\"\\\\$@]*)|(?=[^\\s#])",
+          "beginCaptures": { "0": { "name": "keyword.operator.pipe.prsh" } },
+          "endCaptures": { "1": { "name": "entity.name.function.prsh" } },
+          "patterns": [{ "include": "#comment" }]
         },
-        { "include": "#slot" },
-        { "name": "variable.language.tilde.prsh", "match": "~" },
+        { "name": "constant.character.escape.prsh", "begin": "\\\\$", "end": "^" },
+        { "name": "keyword.operator.pipe.prsh", "match": "\\|" },
+        {
+          "$comment": "The command's name.",
+          "match": "(?:(?<=\\$[(\\s])|(?<=\\$[*?!|&][(\\s])|(?<=\\|))\\s*([^\\s|&;<>()'\"\\\\$@#~][^\\s|&;<>()'\"\\\\$@]*)",
+          "captures": { "1": { "name": "entity.name.function.prsh" } }
+        },
+        { "include": "#value" },
+        { "name": "variable.language.tilde.prsh", "match": "(?<![^\\s|&;<>(])~(?=[/\\s)]|$)" },
         { "name": "string.quoted.single.prsh", "begin": "'", "end": "'" },
         {
           "name": "string.quoted.double.prsh",
@@ -68,30 +79,20 @@
           "end": "\"",
           "patterns": [
             { "name": "constant.character.escape.prsh", "match": "\\\\[\"\\\\$@]" },
-            { "$comment": "`$?` is literal in a string.", "match": "\\$\\?" },
-            { "include": "#env" },
-            { "include": "#command" },
-            { "include": "#slot-expr" }
+            { "include": "#value" }
           ]
         },
         { "name": "constant.character.escape.prsh", "match": "\\\\." },
         { "name": "keyword.operator.glob.prsh", "match": "[*?\\[\\]]" }
       ]
     },
-    "slot": {
+    "comment": { "name": "comment.line.number-sign.prsh", "match": "(?<![^\\s|&;<>(])#.*$" },
+    "value": {
+      "$comment": "In a command, also in a word or `\"...\"`: a plain `$` or a `@`.",
       "patterns": [
-        { "include": "#slot-expr" },
-        {
-          "match": "(@)([A-Za-z_\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}]*)",
-          "captures": {
-            "1": { "name": "punctuation.definition.variable.prsh" },
-            "2": { "name": "variable.other.prsh" }
-          }
-        }
-      ]
-    },
-    "slot-expr": {
-      "patterns": [
+        { "$comment": "The signs are only for Python code.", "match": "\\$(?=[*?!|&])" },
+        { "include": "#env" },
+        { "include": "#command" },
         {
           "name": "meta.embedded.python.prsh",
           "begin": "@\\(",
@@ -99,6 +100,14 @@
           "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.prsh" } },
           "endCaptures": { "0": { "name": "punctuation.section.embedded.end.prsh" } },
           "patterns": [{ "include": "source.python" }]
+        },
+        {
+          "$comment": "The `@` of an address (`me@host`, `${USER}@host`) is text.",
+          "match": "(?<![\\w)}])(@)([\\p{L}_]\\w*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.variable.prsh" },
+            "2": { "name": "variable.other.prsh" }
+          }
         }
       ]
     }

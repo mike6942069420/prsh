@@ -63,10 +63,12 @@ fn main() {
     match first.as_deref() {
         Some("-h" | "--help") => return show(USAGE),
         Some("-V" | "--version") => return show(concat!("prsh ", env!("CARGO_PKG_VERSION"))),
+        Some("--end") => run::end_of(args.get(2)), // what a signal turns prsh into
         _ => {}
     }
-    // Interactive only when it can also draw on the terminal: `x = $prsh` reads a script.
-    let terminal = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    // Interactive only when it can also draw on the terminal, which it does on stderr: `x = $prsh`
+    // and `prsh 2> file` read a script.
+    let terminal = (0..3).all(|fd| unsafe { libc::isatty(fd) } == 1);
     if interactive && !terminal {
         std::process::exit(usage_error("-i needs a terminal"));
     }
@@ -196,6 +198,7 @@ pub fn set_argv(py: Python, argv: Vec<OsString>, path0: &OsStr) -> PyResult<()> 
     let _ = run::ARGV.set(argv);
     run::set_folder(py, "PWD", std::env::current_dir())?;
     py.import("_signal")?; // sets Python's signal handlers
+    run::end_on_signals();
     Ok(())
 }
 
@@ -231,10 +234,11 @@ fn check(print: bool, files: &[OsString]) -> i32 {
 pub fn exec(py: Python, src: &str, filename: &OsStr, single: bool) -> PyResult<()> {
     let (_, compiled) = compile(py, src, filename, single)?;
     if filename == "<string>" {
-        // `-c`: gives its lines to tracebacks, as Python does. They read a file's themselves.
+        // `-c`: gives its lines to tracebacks, as Python 3.13 does. They read a file's themselves.
         let lines = (&compiled, src, filename);
-        py.import("linecache")?
-            .call_method1("_register_code", lines)?;
+        let _ = py
+            .import("linecache")?
+            .call_method1("_register_code", lines);
     }
     let globals = py.import("__main__")?.dict();
     py.import("builtins")?
@@ -305,6 +309,11 @@ fn show_original_line(py: Python, e: &PyErr, src: &str, code: &str) {
         let _ = v.setattr("end_offset", py.None());
         // Python 3.14+ keeps the source here and prints the line (and typo hints) from it.
         let _ = v.setattr("_metadata", py.None());
+        let msg = v.getattr("msg").and_then(|msg| msg.extract::<String>());
+        if msg.is_ok_and(|msg| msg == "expected ':'") && original.contains(':') {
+            let msg = "expected ':' (put the command in brackets when more follows it)";
+            let _ = v.setattr("msg", msg); // `if $? test -f x:`
+        }
     }
 }
 
@@ -364,7 +373,7 @@ fn run_script(
         });
         match result {
             Ok(()) => 0,
-            Err(e) if e.is_instance_of::<PyBrokenPipeError>(py) && reader_gone(py) => {
+            Err(e) if e.is_instance_of::<PyBrokenPipeError>(py) && reader_gone() => {
                 exit(Err(libc::SIGPIPE)) // quietly, as other programs
             }
             Err(e) => match report(py, e) {
@@ -377,19 +386,23 @@ fn run_script(
     if interactive { repl::run(false) } else { code }
 }
 
-/// Whether nothing reads Python's output any more: `prsh s.prsh | head`.
-fn reader_gone(py: Python) -> bool {
-    py.import("sys")
-        .and_then(|sys| sys.getattr("stdout")?.call_method0("flush"))
-        .is_err_and(|e| e.is_instance_of::<PyBrokenPipeError>(py))
+/// Whether nothing reads the output any more: `prsh s.prsh | head`.
+fn reader_gone() -> bool {
+    let mut out = libc::pollfd {
+        fd: 1,
+        events: 0,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut out, 1, 0) > 0 && out.revents & libc::POLLERR != 0 }
 }
 
-/// Ends Python (its threads, exit handlers, open files and output), then prsh: with an exit code,
-/// or of a signal. That is SIGINT after Ctrl-C, like the command it stopped, so a caller such as a
-/// bash loop stops too.
+/// Ends Python (its threads, exit handlers, open files and output), then what still runs, then
+/// prsh: with an exit code, or of a signal. That is SIGINT after Ctrl-C, like the command it
+/// stopped, so a caller such as a bash loop stops too.
 pub fn exit(end: Result<i32, i32>) -> ! {
     Python::attach(|py| {
-        if reader_gone(py)
+        let _ = run::flush_python(py);
+        if reader_gone()
             && let Ok(sys) = py.import("sys")
         {
             let _ = sys.setattr("stdout", py.None()); // nothing to report
@@ -399,14 +412,11 @@ pub fn exit(end: Result<i32, i32>) -> ! {
         ffi::PyGILState_Ensure();
         ffi::Py_FinalizeEx()
     };
+    run::end_all(end.is_ok());
     run::leave_terminal();
-    let code = end.unwrap_or_else(|signal| {
-        unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-            libc::kill(libc::getpid(), signal);
-        }
-        128 + signal
-    });
-    // 120, as Python: its output couldn't be written.
-    std::process::exit(if ended < 0 { 120 } else { code })
+    match end {
+        Err(signal) => run::die(signal),
+        // 120, as Python: its output couldn't be written.
+        Ok(code) => std::process::exit(if ended < 0 { 120 } else { code }),
+    }
 }

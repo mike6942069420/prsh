@@ -30,7 +30,7 @@ def complete(words):
         return [n for n in os.listdir("/dev/mapper") if n != "control"]
     if takes == "<device>":
         try:
-            return $(lsblk -lnpo NAME).splitlines()
+            return $*(lsblk -lnpo NAME)
         except ShellError:
             return []
     return takes.strip("<>").split("|") if "|" in takes else []

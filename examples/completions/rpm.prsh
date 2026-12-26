@@ -16,7 +16,7 @@ def complete(words):
         mode[:2] in ("-q", "-e", "-V") and not set(mode) & set("pf"))
     if on_installed and "-a" not in words:
         try:
-            return $(rpm -qa --qf '%{NAME}\n').splitlines()
+            return $*(rpm -qa --qf '%{NAME}\n')
         except ShellError:
             return []
     return None

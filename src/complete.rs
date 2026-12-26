@@ -36,22 +36,19 @@ impl Completer for Shell {
     fn complete(&mut self, line: &str, pos: usize) -> reedline::CompletionResult {
         let before = &line[..pos];
         let cursor = syntax::cursor(before);
-        let shell = cursor != Cursor::Python;
+        let shell = matches!(cursor, Cursor::Word { .. } | Cursor::Name);
         let (start, mut found) = match cursor {
             Cursor::Nothing => (pos, Vec::new()),
-            Cursor::Python => python_names(before),
-            // `@name`: a Python name (only a name: `@x.y` is x's value, then `.y`), or a bare `@`:
-            // the session's own names.
-            Cursor::Word { start, .. }
-                if before[start..]
-                    .strip_prefix('@')
-                    .is_some_and(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_')) =>
-            {
-                if pos == start + 1 {
-                    (pos, suggestions(own_names()))
-                } else {
-                    python_names(before)
-                }
+            Cursor::Python | Cursor::Name => python_names(before),
+            // Not `wl-copy`: after a `$` alone, only its `wl` would be the command.
+            Cursor::Command(start) => {
+                let mut names = commands(&before[start..]);
+                names.retain(|name| syntax::is_name(name));
+                (start, suggestions(names))
+            }
+            // A bare `@`: the session's own names.
+            Cursor::Word { start, .. } if &before[start..] == "@" => {
+                (pos, suggestions(own_names()))
             }
             Cursor::Word { start, words, file } => {
                 let word = words.last().map_or("", |w| w);
@@ -97,9 +94,9 @@ fn completing<T>(f: impl FnOnce() -> T) -> T {
     let mut modes = saved;
     modes.c_lflag |= libc::ISIG;
     unsafe { libc::tcsetattr(run::STDIN, libc::TCSANOW, &modes) };
-    run::COMPLETING.store(true, Ordering::Relaxed);
+    run::COMPLETING.set(true);
     let found = f();
-    run::COMPLETING.store(false, Ordering::Relaxed);
+    run::COMPLETING.set(false);
     unsafe { libc::tcsetattr(run::STDIN, libc::TCSANOW, &saved) };
     // A Ctrl-C that came after the file's last Python line is still pending: drop it here, or it
     // would stop the next command.
@@ -252,7 +249,7 @@ fn escape(word: &str) -> String {
     for c in word.chars() {
         match c {
             '\n' => value.push_str("'\n'"), // after a `\`, it only continues the line
-            _ if c.is_whitespace() || "'\"\\|&;<>()*?[]$@#".contains(c) => value.extend(['\\', c]),
+            _ if c.is_whitespace() || "'\"\\|&;<>()*?[]$@#`".contains(c) => value.extend(['\\', c]),
             _ => value.push(c),
         }
     }

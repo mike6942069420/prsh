@@ -17,7 +17,7 @@ ${EDITOR} = "vim"
 - **Files:** `.prsh`, `~/.prshrc`, and scripts that start with `#!/usr/bin/env prsh`.
 - **Python**, with VS Code's own Python grammar.
 - **Commands:** `$ ls -l`, `$(ls -l)` and `$ls`, and the same after a sign (`$*`, `$?`, `$!`, `$|`,
-  `$&`), with their names, pipes, redirections, globs, `~` and quotes.
+  `$&`), with their names, pipes, redirections, globs, `~` and quotes. Also in an f-string's `{}`.
 - **Python values in commands:** `@name` and `@(expr)`, also in a word or in double quotes.
 - **Environment variables:** `${NAME}`.
 - **Errors:** what prsh doesn't support in a command (`;`, `&&`, `||`, `&`, and `>&` except in
@@ -28,6 +28,7 @@ Error checking and completion: the Python extension doesn't analyse `.prsh` file
 `prsh --check` for syntax errors.
 
 ## Changelog
+- **0.1.12** (2026-12-27): commands and `${NAME}` in an f-string's `{}`, as prsh 0.14 reads them.
 - **0.1.11** (2026-12-27): commands as prsh 0.13 reads them: `$ ls -l` up to the end of the line, the
   signs `$*`, `$!`, `$|` and `$&`, and `@name` in a word or in double quotes.
 - **0.1.10** (2026-12-25): `1>`, and `@(...)`, `${NAME}` and `$(...)` inside a word, as prsh 0.11

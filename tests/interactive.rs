@@ -971,6 +971,10 @@ fn completion() {
     p.expect("my\\ dir/");
     p.send("\t");
     p.expect("sub/");
+    // `..` is a folder too.
+    p.send("..\t");
+    p.expect(":~] $ cat my\\ dir/../");
+    p.send("\x7f\x7f\x7f");
     // The open menu doesn't move the line.
     assert!(!p.out.contains(">|"), "{}", p.out);
     p.send("a\t\r");
@@ -1038,6 +1042,10 @@ fn completion() {
     p.expect("osp.os.path.isabs('/')\nTrue\n");
     p.python("str.uppe\t('x')\r");
     p.expect("str.upper('x')\n'X'\n");
+    // Names of any language: this one has vowel signs, which aren't alphanumeric to Rust.
+    p.line("नमस्ते = 'na' + 'maste'");
+    p.python("नमस्\t\r");
+    p.expect("namaste'\n");
     // Those that start with `_`, only once it is typed.
     p.line("import types; ns = types.SimpleNamespace(shown=5, _hidden=6)");
     p.python("ns.\t\r");
@@ -1081,6 +1089,21 @@ fn completion() {
     assert_eq!(p.exit_code(), 0);
 }
 
+/// The list is for the word that Tab completes. Typing past that word closes it, and Enter then
+/// runs the line rather than taking a choice.
+#[test]
+fn the_list_closes_after_its_word() {
+    let files = ["f-1", "f-10", "f-2", "out.txt"].map(|name| (name, name));
+    let mut p = Pty::start("list_closes", &files);
+    for keys in ["cp f\t", "1", " ", "o", "u", "\r"] {
+        p.send(keys);
+        p.pause(100);
+    }
+    p.expect(":~] $ cp f-1 ou\n[tester@");
+    let read = |name: &str| std::fs::read_to_string(p.home.join(name)).unwrap();
+    assert_eq!((&*read("ou"), &*read("out.txt")), ("f-1", "out.txt"));
+}
+
 #[test]
 fn editing_keys() {
     let mut p = Pty::start("keys", &[]);
@@ -1100,6 +1123,8 @@ fn editing_keys() {
     run(&mut p, "cho k''l\x01\x01\x01e", "\nkl\n");
     // A line without a `$ ` has only one start, a block's line too.
     run(&mut p, "\x15rint(2 * 3)\x01p", "\n6\n");
+    // In a block, a command's `$ ` comes after the indentation.
+    run(&mut p, "\x15for i in [7]:\r$ cho m''n\x01e\r", "\nmn\n");
     // Ctrl-U cuts to the start of its line, not the lines above.
     let block = "\x15for i in [7]:\rjunk\x15  print(i * 8)\r\r";
     run(&mut p, block, "\n56\n");
@@ -1109,6 +1134,7 @@ fn editing_keys() {
     // Ctrl-D/Delete, Ctrl-Y.
     run(&mut p, "echo g''h junk/junk\x17", "\ngh\n");
     run(&mut p, "echo i''j k/junk\x1b\x7f", "\nij k/\n");
+    run(&mut p, "echo k''l m/no\x1b\x7f\x01\x05\x19", "\nkl m/no\n");
     run(&mut p, "garbage\x15$ echo k''l", "\nkl\n");
     let right = "\x1b[C".repeat(9);
     run(&mut p, &format!("echo m''nX\x01{right}\x0b"), "\nmn\n");
@@ -1120,6 +1146,9 @@ fn editing_keys() {
     // Ctrl-Z undoes, and the cursor goes back too. Ctrl-G redoes.
     run(&mut p, "echo w''x\x15\x1a", "\nwx\n");
     run(&mut p, "cho y''z\x01\x1b[200~junk\x1b[201~\x1ae", "\nyz\n");
+    // Ctrl-Z goes back to the `$ ` that prsh typed, not further.
+    run(&mut p, "\x1aecho a''b", "\nab\n");
+    run(&mut p, "x y\x17\x1a\x1a\x1a\x1aecho c''d", "\ncd\n");
     run(&mut p, "junk\x15\x1a\x07$ echo r''s", "\nrs\n");
     // Up recalls the previous line.
     run(&mut p, "\x1b[A", "\nrs\n");
@@ -1294,6 +1323,24 @@ fn history() {
     p.expect("\n8\n10\n");
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
+}
+
+/// An empty line runs a block above its other lines too, where it isn't kept: Up leaves the cursor
+/// on the first line. In a string, it is one line more.
+#[test]
+fn a_recalled_block_runs_again() {
+    let block = "for i in [3, 4]:<\\n>    print(i * 7)\n";
+    let mut p = Pty::start("recalled_block", &[(".prsh_history", block)]);
+    for _ in 0..2 {
+        p.send("\x1b[A\r\r");
+        p.expect("\n21\n28\n[tester@");
+    }
+    let history = std::fs::read_to_string(p.home.join(".prsh_history")).unwrap();
+    assert_eq!(history, block);
+    p.send("\x1b[A\rprint(i)\r\r");
+    p.expect("\n3\n21\n4\n28\n");
+    p.python("for i in [1]:\rs = '''a\r\rb'''\rprint([s])\x1b[A\x1b[A\r\x1b[1;5F\r\r");
+    p.expect("\n['a\\n    \\n    \\n    b']\n");
 }
 
 /// One press of Up or Down is one line, also after a move or an edit, as in bash. A line that was
@@ -1699,6 +1746,17 @@ fn interactive_after_a_script() {
     assert_eq!(p.exit_code(), 0);
 }
 
+/// What a completion file's command prints isn't shown: it would go over the line being typed.
+#[test]
+fn a_completion_file_that_prints() {
+    let file = "def complete(words):\n    $ echo prin''ted\n    \
+                $ sh -c 'echo prin\"\"ted >&2' 2>&1\n    return ['one']\n";
+    let mut p = Pty::start("prints", &[(".config/prsh/completions/foo.prsh", file)]);
+    p.send("foo \t");
+    p.expect(":~] $ foo one ");
+    assert!(!p.out.contains("printed"), "{}", p.out);
+}
+
 #[test]
 fn program_completions() {
     let tool = r#"
@@ -1996,6 +2054,20 @@ esac"#,
             "pingy",
             r#"printf 'Usage: pingy <host>\n\nOptions:\n  -c, --count <n>   stop after <n> replies\n'"#,
         ),
+        // git: what a command can do, its options, also after an alias, but one that starts with `!`
+        // would run.
+        (
+            "git",
+            "git",
+            r#"case "$*" in
+  "config alias.am") echo 'commit --amend' ;;
+  "config alias.wip") echo '!git add -A' ;;
+  --list-cmds=parseopt) echo 'commit stash' ;;
+  "commit --git-completion-helper") echo '--message= --patch --' ;;
+  "stash --git-completion-helper") echo 'apply pop --pathspec-from-file= --' ;;
+  wip*) touch ran ;;
+esac"#,
+        ),
     ];
     let mut files: Vec<(String, String)> = vec![
         ("stuff.txt".into(), String::new()),
@@ -2043,6 +2115,10 @@ esac"#,
         ("$(pingy --cou", "$(pingy --count "),
         ("$(pingy mys", "$(pingy myserver "),
         ("$(pydoc3 json.dec", "$(pydoc3 json.decoder "),
+        ("$(git wip --pa", "$(git wip --pa"),
+        ("$(git wip stu", "$(git wip stuff.txt "),
+        ("$(git am --pa", "$(git am --patch "),
+        ("$(git stash p", "$(git stash pop "),
     ] {
         p.python(&format!("{typed}\t"));
         p.expect(&format!(":~] {completed}"));
@@ -2105,8 +2181,7 @@ fn exit_in_prshrc() {
     assert_eq!(p.exit_code(), 3);
 }
 
-/// Without a HOME, or with a relative one, no `.prshrc` and a history in memory only: never the
-/// current folder's.
+/// With a relative HOME, no `.prshrc` and a history in memory only: never the current folder's.
 #[test]
 fn no_home() {
     let mut p = Pty::start(
@@ -2114,29 +2189,38 @@ fn no_home() {
         &[("sub/.prshrc", "print('RAN' + ' FROM CWD')\n")],
     );
     p.run("cd sub");
-    for env in ["-u HOME", "HOME=."] {
-        p.run(&format!("env {env} {}", env!("CARGO_BIN_EXE_prsh")));
-        p.expect(":sub] $ ");
-        p.send("echo child' 'here\r");
-        p.expect("child here");
-        p.expect(":sub] $ ");
-        // Up recalls it.
-        p.send("\x1b[A");
-        p.expect(":sub] $ echo child' 'here");
-        p.send("\r");
-        p.expect("child here");
-        // The child's prompt, then the outer shell's, which looks the same.
-        p.expect(":sub] $ ");
-        p.send("\x04");
-        p.expect(":sub] $ ");
-        p.line("print('outer' + ' back')");
-        p.expect("outer back");
-    }
+    p.run(&format!("env HOME=. {}", env!("CARGO_BIN_EXE_prsh")));
+    p.expect(":~] $ ");
+    p.send("echo child' 'here\r");
+    p.expect("child here");
+    p.expect(":~] $ ");
+    // Up recalls it.
+    p.send("\x1b[A");
+    p.expect(":~] $ echo child' 'here");
+    p.send("\r");
+    p.expect("child here");
+    p.expect(":~] $ ");
+    p.send("\x04");
+    p.expect(":sub] $ ");
+    p.line("print('outer' + ' back')");
+    p.expect("outer back");
     let home = p.home.clone();
     assert!(!p.out.contains("RAN FROM CWD"), "{}", p.out);
     assert!(!home.join("sub/.prsh_history").exists());
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
+}
+
+/// A `HOME` that goes through a link, as where `/home` is one, is `~` in the prompt too.
+#[test]
+fn a_home_behind_a_link() {
+    let mut p = Pty::start("linked_home", &[("src/x", "")]);
+    p.line("import os; os.symlink('.', 'link'); os.environ['HOME'] += '/link'");
+    p.expect(":~] $ ");
+    p.run("cd src");
+    p.expect(":src] $ ");
+    p.run("cd");
+    p.expect(":~] $ ");
 }
 
 /// What the terminal is told: where each prompt starts, where a command's output starts and ends
@@ -2200,8 +2284,27 @@ fn files_that_cannot_be_read() {
         p.pause(500); // the outer shell's prompt looks the same
     }
     assert_eq!(std::fs::read_to_string(&locked).unwrap(), "$ echo old\n");
+    let mode = std::fs::metadata(&locked).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o400);
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
+}
+
+/// A history file that a command deletes comes back with the next command, readable only by the user
+/// again. Leaving doesn't bring it back.
+#[test]
+fn a_deleted_history_file() {
+    let mut p = Pty::start("deleted_history", &[]);
+    p.next_prompt("rm ~/.prsh_history\r");
+    p.next_prompt("echo one\r");
+    let file = p.home.join(".prsh_history");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "$ echo one\n");
+    p.next_prompt("rm ~/.prsh_history\r");
+    p.send("\x04");
+    assert_eq!(p.exit_code(), 0);
+    assert!(!file.exists());
 }
 
 /// What a command changes in the terminal stays (`stty`), unless it failed: it may have left it in
@@ -2223,6 +2326,16 @@ fn terminal_settings() {
     p.expect("['echo']\n");
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
+}
+
+/// What is typed has the terminal's own color, and what is selected is reversed: reedline's own
+/// colors for them are white, which can't be read on a white background.
+#[test]
+fn typed_text_has_no_color() {
+    let mut p = Pty::start("typed_text", &[]);
+    p.send("echo one\x1b[1;2D"); // Shift-Left selects a character
+    p.wait("a selection", |p| p.raw.contains("\x1b[7;39me"));
+    assert!(!p.raw.contains("\x1b[37m"), "{:?}", p.raw);
 }
 
 /// A change to LS_COLORS shows at the next Tab.
@@ -2259,6 +2372,7 @@ fn enter_in_a_command() {
         ("a |", "cat", "[a]"),
         ("@(40 +", "2)", "[42]"),
         ("$(echo a", "b)", "[a b]"),
+        ("$(echo a >", "/dev/stderr)x", "a\n[x]"),
     ] {
         p.send(&format!("printf '[%s]' {first}\r"));
         p.send(&format!("{second}\r"));
@@ -2323,7 +2437,7 @@ fn commands_and_python() {
     // An error shows the line as it is on the screen.
     p.send("echo )\r");
     p.expect("    $ echo )\n");
-    p.expect("SyntaxError: unexpected )");
+    p.expect("SyntaxError: unexpected bracket");
     // Nothing after the `$ `, or nothing at all, does nothing. Ctrl-D there leaves, and elsewhere
     // deletes.
     p.expect(":~] $ ");
@@ -2422,6 +2536,11 @@ fn custom_prompt() {
     p.expect("»$ cat f");
     p.send("\x1b");
     p.pause(100);
+    // The name of a folder that isn't UTF-8, as Python gives it.
+    p.line("sys.ps1 = 'caf\\udce9> '");
+    p.expect("caf");
+    p.expect("> $ ");
+    assert!(p.raw.contains("caf\u{fffd}"), "{}", p.raw);
     p.line("del sys.ps1");
     p.expect(":~] $ ");
     p.line("exit()");

@@ -39,20 +39,25 @@ stdin if there is no terminal. ${0} is FILE (or -c, -) and ${1}... are the ARGs.
 
 fn main() {
     let mut args: Vec<OsString> = std::env::args_os().collect();
-    // Options come first: `-x` and `-i`, apart or together (`-xi`), and `--no-completions`.
+    // Options come first, apart or together: `-x -i`, `-xi`, `-xc CODE`.
     let mut interactive = false;
-    while let Some(option @ ("-x" | "-i" | "-xi" | "-ix" | "--no-completions")) =
-        args.get(1).and_then(|a| a.to_str())
-    {
-        if option == "--no-completions" {
-            complete::FILES.store(false, Ordering::Relaxed);
-        } else {
-            interactive |= option.contains('i');
-            run::TRACE.fetch_or(option.contains('x'), Ordering::Relaxed);
+    while let Some(option) = args.get(1).and_then(|a| a.to_str()) {
+        match option.as_bytes() {
+            b"--no-completions" => complete::FILES.store(false, Ordering::Relaxed),
+            [b'-', b'x', ..] => run::TRACE.store(true, Ordering::Relaxed),
+            [b'-', b'i', ..] => interactive = true,
+            _ => break,
         }
-        args.remove(1);
+        let more = !option.starts_with("--") && option.len() > 2;
+        let others = more.then(|| format!("-{}", &option[2..]).into());
+        args.splice(1..2, others);
     }
     let first = args.get(1).map(|a| a.to_string_lossy());
+    let others = match (first.as_deref(), args.get(3)) {
+        (Some("--end"), Some(others)) => others.as_encoded_bytes().to_vec(),
+        _ => std::fs::read("/proc/thread-self/children").unwrap_or_default(),
+    };
+    let _ = run::OTHERS.set(CString::new(others).unwrap_or_default());
     // `${0}` and the script's arguments, after the options.
     let argv = |name: &str, from: usize| {
         let rest = args.iter().skip(from).cloned();
@@ -133,12 +138,15 @@ pub fn why(e: &impl std::fmt::Display) -> String {
 /// Python doesn't set its signal handlers itself: `set_argv` does it, so Ctrl-C ends prsh quietly
 /// until then, and programs don't inherit SIGXFSZ ignored. SIGCHLD gets its default back: whatever
 /// started prsh may have left it ignored, the kernel would then drop exit statuses, and a failing
-/// command would look like a success.
+/// command would look like a success. So do those that Rust handles, as in any Python program.
 ///
 /// Code is compiled without column positions: a translated line is longer than the line the
 /// user wrote, so tracebacks would mark the wrong part of it with `^^^`.
 fn init_python() {
     unsafe {
+        for s in [libc::SIGCHLD, libc::SIGSEGV, libc::SIGBUS] {
+            libc::signal(s, libc::SIG_DFL);
+        }
         let mut config = std::mem::MaybeUninit::uninit();
         ffi::PyConfig_InitPythonConfig(config.as_mut_ptr());
         let mut config = config.assume_init();
@@ -150,15 +158,18 @@ fn init_python() {
             ffi::Py_ExitStatusException(status);
         }
         ffi::PyEval_SaveThread();
-        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
     }
     Python::attach(|py| -> PyResult<()> {
+        // pyo3 makes this type at its first error, and hangs if no memory is left by then.
+        py.get_type::<pyo3::panic::PanicException>();
         let b = py.import("builtins")?;
         b.setattr("ShellError", py.get_type::<run::ShellError>())?;
         b.setattr("__prsh_sh__", wrap_pyfunction!(run::sh, py)?)?;
         b.setattr("__prsh_env__", Py::new(py, run::Env)?)?;
         b.setattr("__prsh_compile__", wrap_pyfunction!(compile_module, py)?)?;
-        py.run(IMPORT_PRSH, Some(&pyo3::types::PyDict::new(py)), None)
+        // Under the name of importlib's own file, for tracebacks to leave it out too.
+        let file = c"<frozen importlib._bootstrap_external>";
+        PyModule::from_code(py, IMPORT_PRSH, file, c"_prsh").map(drop)
     })
     .expect("prsh: cannot set up Python");
 }
@@ -170,7 +181,8 @@ import _frozen_importlib_external as m, sys  # importlib's own, already loaded
 
 class PrshLoader(m.SourceFileLoader):
     def source_to_code(self, data, path, *_, **__):
-        return __prsh_compile__(data.decode(), path)  # UTF-8, like scripts
+        own = m._bootstrap._call_with_frames_removed  # tracebacks leave out what leads there
+        return own(__prsh_compile__, data.decode(), path)  # UTF-8, like scripts
 
     def path_stats(self, path):
         raise OSError  # no modification time: no cache
@@ -191,6 +203,7 @@ fn compile_module<'py>(py: Python<'py>, src: &str, path: OsString) -> PyResult<B
 /// replace no module that Python or prsh imports. From then on, Ctrl-C raises `KeyboardInterrupt`.
 pub fn set_argv(py: Python, argv: Vec<OsString>, path0: &OsStr) -> PyResult<()> {
     let sys = py.import("sys")?;
+    sys.setattr("orig_argv", std::env::args_os().collect::<Vec<_>>())?;
     sys.setattr("argv", argv.clone())?;
     let path = sys.getattr("path")?;
     let at = if path0.is_empty() { path.len()? } else { 0 };
@@ -310,7 +323,7 @@ fn show_original_line(py: Python, e: &PyErr, src: &str, code: &str) {
         // Python 3.14+ keeps the source here and prints the line (and typo hints) from it.
         let _ = v.setattr("_metadata", py.None());
         let msg = v.getattr("msg").and_then(|msg| msg.extract::<String>());
-        if msg.is_ok_and(|msg| msg == "expected ':'") && original.contains(':') {
+        if msg.is_ok_and(|msg| msg == "expected ':'") && format!("{original} ").contains(": ") {
             let msg = "expected ':' (put the command in brackets when more follows it)";
             let _ = v.setattr("msg", msg); // `if $? test -f x:`
         }
@@ -363,7 +376,7 @@ fn run_script(
     let (filename, path0) = (filename.as_ref(), path0.as_ref());
     let code = Python::attach(|py| {
         let result = set_argv(py, argv, path0).and_then(|_| {
-            if !path0.is_empty() {
+            if filename != "<string>" {
                 py.import("__main__")?.setattr("__file__", filename)?;
             }
             match src {

@@ -1,19 +1,19 @@
 //! Runtime of shell blocks: `__prsh_sh__`, `__prsh_env__`, builtins and job control.
 
-use crate::syntax::{self, Part, REDIRECTIONS, RedirKind, Word};
+use crate::syntax::{self, Part, Word};
 use crate::why;
 use libc::{SIGCHLD, SIGCONT, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH};
 use pyo3::exceptions::{
     PyAttributeError, PyKeyboardInterrupt, PySyntaxError, PySystemExit, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyString, PyTuple};
+use pyo3::types::{IntoPyDict, PyBool, PyBytes, PyIterator, PyString, PyTuple};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Seek, Write};
+use std::io::{self, PipeReader, PipeWriter, Read, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
@@ -196,6 +196,10 @@ fn number(job: &Mutex<Job>) -> usize {
     job.id
 }
 
+/// The children that prsh had as it started, which it doesn't end: in bash, `prsh s > >(tee log)`
+/// makes `tee` one, and it reads until prsh has ended.
+pub static OTHERS: OnceLock<CString> = OnceLock::new();
+
 /// As prsh ends, ends what it still runs: SIGTERM to its children until nothing is left, and
 /// SIGKILL after 10 s. From here on the kernel gives it each process whose parent ends, so what
 /// they started ends too, but not what a finished command left behind. With `says`, says how many
@@ -224,6 +228,7 @@ pub fn end_all(says: bool) {
         libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0); // some children wait for that
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
     }
+    let others = OTHERS.get().map_or("", |pids| pids.to_str().unwrap_or(""));
     let start = Instant::now();
     loop {
         let mut status = 0;
@@ -238,15 +243,17 @@ pub fn end_all(says: bool) {
         }
         // Also waits for what isn't its child, in the group of one: its parent had ended before.
         told.retain(|&target| unsafe { libc::kill(target, 0) } == 0);
-        let seconds = start.elapsed().as_secs();
-        if pid < 0 && told.is_empty() || seconds > 10 {
-            return; // nothing is left, or only another user's
-        }
         // Each thread has its own.
         let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
         let children = threads.flat_map(|t| std::fs::read_to_string(t?.path().join("children")));
         let children: String = children.collect();
-        for target in children.split_whitespace().flat_map(str::parse).map(target) {
+        let ours = |pid: &&str| !others.split_whitespace().any(|other| other == *pid);
+        let mut children = children.split_whitespace().filter(ours).peekable();
+        let seconds = start.elapsed().as_secs();
+        if children.peek().is_none() && told.is_empty() || seconds > 10 {
+            return; // nothing is left, or only another user's
+        }
+        for target in children.flat_map(str::parse).map(target) {
             if told.insert(target) {
                 terminate(target); // once: some take a second one for "at once"
             }
@@ -265,7 +272,9 @@ pub fn end_on_signals() {
     extern "C" fn end(signal: i32) {
         let number = [b'0' + (signal / 10) as u8, b'0' + (signal % 10) as u8, 0];
         let [name, option] = [c"prsh", c"--end"].map(|text| text.as_ptr());
-        let args = [name, option, number.as_ptr().cast(), std::ptr::null()];
+        let number = number.as_ptr().cast();
+        let others = OTHERS.get().map_or(c"", |others| others).as_ptr();
+        let args = [name, option, number, others, std::ptr::null()];
         unsafe { libc::execv(c"/proc/self/exe".as_ptr(), args.as_ptr()) };
         die(signal)
     }
@@ -280,14 +289,14 @@ pub fn end_on_signals() {
         for s in (1..32).filter(|s| !others.contains(s)) {
             let mut before: libc::sigaction = std::mem::zeroed();
             libc::sigaction(s, &action, &mut before);
-            if before.sa_sigaction == libc::SIG_IGN {
-                libc::sigaction(s, &before, std::ptr::null_mut()); // `nohup prsh`
+            if before.sa_sigaction != libc::SIG_DFL {
+                libc::sigaction(s, &before, std::ptr::null_mut()); // `nohup`, PYTHONFAULTHANDLER
             }
         }
     }
 }
 
-/// `prsh --end SIGNAL`.
+/// `prsh --end SIGNAL OTHERS`.
 pub fn end_of(signal: Option<&OsString>) -> ! {
     end_all(false);
     die(signal.and_then(|s| s.to_str()?.parse().ok()).unwrap_or(0))
@@ -346,8 +355,8 @@ impl Handle {
 #[pyclass(name = "Lines")]
 pub struct Lines {
     job: Shared,
-    /// The output, until its end.
-    out: Option<BufReader<PipeReader>>,
+    /// The output, until its end, and the Python file that reads it, which Ctrl-C stops.
+    out: Option<(PipeReader, Py<PyIterator>)>,
 }
 
 #[pymethods]
@@ -359,13 +368,14 @@ impl Lines {
     /// The next line, without its `\n` or `\r\n`. At the end, waits for the command, and raises
     /// as `$(...)` does if it failed. Ctrl-C stops the read or the wait.
     fn __next__(&mut self, py: Python) -> PyResult<Option<Py<PyAny>>> {
-        let Some(out) = &mut self.out else {
+        let Some((_, file)) = &self.out else {
             return Ok(None);
         };
-        let line = read_line(py, out)?;
-        if !line.is_empty() {
+        if let Some(line) = file.bind(py).clone().next() {
+            let line = line?;
+            let line: &[u8] = line.extract()?;
             let text = line.strip_suffix(b"\r\n").or(line.strip_suffix(b"\n"));
-            let text = OsStr::from_bytes(text.unwrap_or(&line));
+            let text = OsStr::from_bytes(text.unwrap_or(line));
             return Ok(Some(text.into_pyobject(py)?.into_any().unbind()));
         }
         // Kept until it has ended: after a Ctrl-C here, the next call waits again.
@@ -396,40 +406,15 @@ impl Ended {
     }
 }
 
-/// Reads a line, with its `\n`, or what comes before the end. After a signal, `read_until` would
-/// read again: here Ctrl-C stops it.
-fn read_line(py: Python, out: &mut BufReader<PipeReader>) -> PyResult<Vec<u8>> {
-    let mut text = Vec::new();
-    loop {
-        let read: io::Result<()> = py.detach(|| {
-            loop {
-                let buf = out.fill_buf()?;
-                let last = buf.iter().position(|&b| b == b'\n');
-                let n = last.map_or(buf.len(), |k| k + 1);
-                text.try_reserve(n)?;
-                text.extend_from_slice(&buf[..n]);
-                out.consume(n);
-                if n == 0 || last.is_some() {
-                    return Ok(());
-                }
-            }
-        });
-        match read {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => py.check_signals()?,
-            read => return Ok(read.map(|()| text)?),
-        }
-    }
-}
-
 /// Reads the pipes to their ends, all at once: one that is full stops the command. Ctrl-C stops it
 /// once `job` has ended (it got the Ctrl-C too, and what it still writes is part of how it ends).
-fn read_all<const N: usize>(
+fn read_all(
     py: Python,
-    mut pipes: [Option<PipeReader>; N],
+    mut pipes: [Option<PipeReader>; 2],
     job: &Mutex<Job>,
-) -> PyResult<[Vec<u8>; N]> {
-    const SIZE: usize = 1 << 16; // what a pipe holds
-    let mut texts = [const { Vec::new() }; N];
+) -> PyResult<[Vec<u8>; 2]> {
+    let mut texts = [Vec::new(), Vec::new()];
+    let mut buffer = vec![0; 1 << 16]; // what a pipe holds
     while pipes.iter().any(Option::is_some) {
         let mut ready = pipes.each_ref().map(|pipe| libc::pollfd {
             fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
@@ -438,7 +423,7 @@ fn read_all<const N: usize>(
         });
         // The errors end with the job: a process that it left behind may still hold them.
         let limit = if pipes[0].is_some() { -1 } else { 100 };
-        let found = py.detach(|| unsafe { libc::poll(ready.as_mut_ptr(), N as _, limit) });
+        let found = py.detach(|| unsafe { libc::poll(ready.as_mut_ptr(), 2, limit) });
         if found <= 0 && lock(job).poll() {
             py.check_signals()?;
             if found == 0 {
@@ -449,12 +434,9 @@ fn read_all<const N: usize>(
             if let Some(from) = pipe
                 && ready[i].revents != 0
             {
-                let text = &mut texts[i];
-                let start = text.len();
-                text.try_reserve(SIZE).map_err(io::Error::from)?;
-                text.resize(start + SIZE, 0);
-                let n = from.read(&mut text[start..])?;
-                text.truncate(start + n);
+                let n = from.read(&mut buffer)?;
+                texts[i].try_reserve(n).map_err(io::Error::from)?;
+                texts[i].extend_from_slice(&buffer[..n]);
                 if n == 0 {
                     *pipe = None;
                 }
@@ -584,7 +566,8 @@ fn env_get(name: &str) -> Option<OsString> {
 }
 
 fn home(py: Python) -> PyResult<OsString> {
-    std::env::var_os("HOME").ok_or_else(|| simple_error(py, "HOME is not set".into()))
+    let home = std::env::home_dir().map(OsString::from);
+    home.ok_or_else(|| simple_error(py, "HOME is not set".into()))
 }
 
 /// Sets (or with `None` removes) an environment variable through `os.environ`, so Python's
@@ -857,7 +840,7 @@ fn glob(py: Python, base: &[u8], pattern: &[u8], out: &mut Vec<OsString>) -> PyR
 
 struct Proc {
     args: Vec<OsString>,
-    redirs: Vec<(RedirKind, OsString)>,
+    redirs: Vec<(&'static str, OsString)>,
 }
 
 /// A pipeline as `-x` shows it: expanded, and quoted so it reads (and pastes) as one `$(...)`.
@@ -866,10 +849,9 @@ fn trace(procs: &[Proc]) -> String {
         .iter()
         .map(|p| {
             let mut text = quote(&p.args);
-            for (kind, target) in &p.redirs {
-                let op = REDIRECTIONS.iter().find(|(_, k)| k == kind);
-                text = format!("{text} {}", op.map_or("", |r| r.0));
-                if *kind != RedirKind::ErrToOut {
+            for (op, target) in &p.redirs {
+                text = format!("{text} {op}");
+                if *op != "2>&1" {
                     text = format!("{text} {}", quote(std::slice::from_ref(target)));
                 }
             }
@@ -907,15 +889,15 @@ pub fn sh(py: Python, sign: &str, text: &str, slots: &Bound<PyTuple>) -> PyResul
             return Err(simple_error(py, "empty command".into()));
         }
         let mut redirs = Vec::new();
-        for (kind, word) in &cmd.redirs {
+        for (op, word) in &cmd.redirs {
             let mut target = Vec::new();
-            let globs = *kind != RedirKind::HereStr; // `<<<` gives a text
+            let globs = *op != "<<<"; // which gives a text
             expand(py, word, slots, globs, &mut target)?;
             let Ok([target]) = <[OsString; 1]>::try_from(target) else {
                 let msg = "a redirection needs exactly one file name (or text, for <<<)";
                 return Err(simple_error(py, msg.into()));
             };
-            redirs.push((*kind, target));
+            redirs.push((*op, target));
         }
         procs.push(Proc { args, redirs });
     }
@@ -931,13 +913,10 @@ pub fn sh(py: Python, sign: &str, text: &str, slots: &Bound<PyTuple>) -> PyResul
             let msg = "can't be used in a pipeline, be redirected, or with $| or $&";
             return Err(simple_error(py, format!("{name} {msg}")));
         }
-        let (done, out) = match builtin(py, name, &procs[0].args) {
-            Ok(out) => (Ok(()), out),
-            Err(e) => (Err(e), String::new()),
-        };
+        let mut out = String::new();
+        let done = builtin(py, name, &procs[0].args, &mut out);
         if !captures(sign) {
             print!("{out}");
-            let _ = io::stdout().flush();
         }
         return value(py, sign, done, out.as_bytes(), None);
     }
@@ -1026,22 +1005,23 @@ fn execute(py: Python, procs: Vec<Proc>, sign: &str, text: &str) -> PyResult<Py<
     }
     let job = Arc::new(Mutex::new(job));
     lock(&JOBS).push(job.clone());
-    match sign {
+    let how = match sign {
         "|" if started.is_ok() => {
-            let out = output.map(BufReader::new);
-            return Ok(Py::new(py, Lines { job, out })?.into_any());
+            let mut lines = Lines { job, out: None };
+            if let Some(pipe) = output {
+                let ours = [("closefd", false)].into_py_dict(py)?;
+                let args = (pipe.as_raw_fd(), "rb");
+                let file = py.import("io")?.call_method("open", args, Some(&ours))?;
+                lines.out = Some((pipe, file.try_iter()?.unbind()));
+            }
+            return Ok(Py::new(py, lines)?.into_any());
         }
         "&" if started.is_ok() => {
             number(&job);
             return Ok(Py::new(py, Handle(job))?.into_any());
         }
-        _ => {}
-    }
-
-    let how = if sign.is_empty() {
-        Wait::Run
-    } else {
-        Wait::Value
+        "" => Wait::Run,
+        _ => Wait::Value,
     };
     let wait = || wait_job(&job, how);
     let (read, waited) = thread::scope(|s| {
@@ -1130,7 +1110,7 @@ fn command(
     let errors = job.errors.as_ref().map(PipeWriter::try_clone).transpose()?;
     let mut stderr = errors.map(OwnedFd::from);
     let mut err_to_out = false;
-    for (kind, t) in &p.redirs {
+    for (op, t) in &p.redirs {
         // Python opens it, so Ctrl-C stops the wait for the other end of a named pipe.
         let open = |flags| -> PyResult<Option<OwnedFd>> {
             let fd = py.import("os")?.call_method1("open", (t, flags, 0o666));
@@ -1146,9 +1126,9 @@ fn command(
         };
         let write = || open(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC);
         let append = || open(libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND);
-        match kind {
-            RedirKind::In => stdin = open(libc::O_RDONLY)?,
-            RedirKind::HereStr => {
+        match *op {
+            "<" => stdin = open(libc::O_RDONLY)?,
+            "<<<" => {
                 // A file in memory: a pipe holds only the start of a long text, and to write the
                 // rest prsh would have to wait for the command.
                 let fd = py.import("os")?.call_method1("memfd_create", ("prsh",))?;
@@ -1157,20 +1137,21 @@ fn command(
                 file.rewind()?;
                 stdin = Some(file.into());
             }
-            RedirKind::Out => stdout = write()?,
-            RedirKind::Append => stdout = append()?,
-            RedirKind::Err => stderr = write()?,
-            RedirKind::ErrAppend => stderr = append()?,
-            RedirKind::ErrToOut => err_to_out = true,
+            ">" => stdout = write()?,
+            ">>" => stdout = append()?,
+            "2>" => stderr = write()?,
+            "2>>" => stderr = append()?,
+            _ => err_to_out = true, // `2>&1`
         }
     }
-    if err_to_out {
-        stderr = Some(match &stdout {
-            Some(fd) => fd.try_clone()?,
-            None => io::stdout().as_fd().try_clone_to_owned()?,
-        });
-    }
     let completing = COMPLETING.get();
+    if err_to_out {
+        stderr = match &stdout {
+            Some(fd) => Some(fd.try_clone()?),
+            None if completing => None,
+            None => Some(io::stdout().as_fd().try_clone_to_owned()?),
+        };
+    }
     let stdio = |fd: Option<OwnedFd>, null| match fd {
         Some(fd) => Stdio::from(fd),
         None if null => Stdio::null(),
@@ -1182,14 +1163,14 @@ fn command(
     let mut c = Command::new(&p.args[0]);
     c.args(&p.args[1..])
         .stdin(stdio(stdin, completing || aside))
-        .stdout(stdio(stdout, false))
+        .stdout(stdio(stdout, completing))
         .stderr(stdio(stderr, completing));
     // The kernel sends SIGTERM to a background job however prsh ends, also with `kill -9`. Not to
     // that of another thread, which would get it when the thread ends. Nor to the commands that
     // scripts wait for: with a `pre_exec`, each would first copy the map of prsh's memory.
-    let main = unsafe { libc::gettid() == libc::getpid() };
-    let signal = if main { libc::SIGTERM } else { 0 };
     if job.term.is_some() || !waits {
+        let main = unsafe { libc::gettid() == libc::getpid() };
+        let signal = if main { libc::SIGTERM } else { 0 };
         let (term, pgid, sessions) = (job.term, job.pgid, job.sessions);
         // Runs in the child between fork and exec: only async-signal-safe calls.
         unsafe {
@@ -1311,9 +1292,9 @@ fn finish(py: Python, job: &Mutex<Job>, waited: Waited, out: Option<&OsStr>) -> 
         return Err(PyKeyboardInterrupt::new_err(()));
     }
     lock(job).id = 0; // after `fg`: nothing to say at the next prompt
+    py.check_signals()?; // a Ctrl-C, whatever the command did with it: many exit with an error
     let interrupted = |s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGINT;
     if (lock(job).children.iter()).any(|c| c.status.is_some_and(interrupted)) {
-        py.check_signals()?; // if prsh got the Ctrl-C too, or Python would raise a second one
         return Err(PyKeyboardInterrupt::new_err(()));
     }
     check(py, &lock(job), out)
@@ -1356,41 +1337,35 @@ fn find_job(py: Python, args: &[OsString]) -> PyResult<Shared> {
     Ok(job)
 }
 
-fn builtin(py: Python, name: &str, args: &[OsString]) -> PyResult<String> {
-    if name == "cd" {
-        return cd(py, args).map(|_| String::new());
-    }
-    if name == "exit" {
-        return Err(match args {
+/// Adds the lines that it gives to `out`.
+fn builtin(py: Python, name: &str, args: &[OsString], out: &mut String) -> PyResult<()> {
+    match name {
+        "cd" => cd(py, args),
+        "exit" => Err(match args {
             [_] => PySystemExit::new_err(0),
             [_, code] if let Ok(code) = code.to_string_lossy().parse::<i32>() => {
                 PySystemExit::new_err(code)
             }
             _ => simple_error(py, "exit: takes one number, or nothing".into()),
-        });
-    }
-    if TERM.get().is_none() {
-        let msg = format!("{name}: no job control outside the interactive shell");
-        return Err(simple_error(py, msg));
-    }
-    match name {
+        }),
+        _ if TERM.get().is_none() => {
+            let msg = format!("{name}: no job control outside the interactive shell");
+            Err(simple_error(py, msg))
+        }
         "jobs" => {
             reap_jobs(true);
-            Ok(lock(&JOBS)
-                .iter()
-                .map(|j| lock(j))
-                .filter(|j| j.id > 0)
-                .map(|j| {
-                    let state = if j.stopped() { "stopped" } else { "running" };
-                    format!("[{}] {} {state}  {}\n", j.id, j.pid(), j.text)
-                })
-                .collect())
+            for j in lock(&JOBS).iter().map(|j| lock(j)).filter(|j| j.id > 0) {
+                let state = if j.stopped() { "stopped" } else { "running" };
+                *out += &format!("[{}] {} {state}  {}\n", j.id, j.pid(), j.text);
+            }
+            Ok(())
         }
         "bg" => {
             let job = find_job(py, args)?;
             let j = lock(&job);
             unsafe { libc::kill(-j.pgid, SIGCONT) };
-            Ok(format!("[{}] {}\n", j.id, j.text))
+            *out = format!("[{}] {}\n", j.id, j.text);
+            Ok(())
         }
         _ => {
             // fg
@@ -1405,7 +1380,7 @@ fn builtin(py: Python, name: &str, args: &[OsString]) -> PyResult<String> {
                 libc::kill(-pgid, SIGCONT);
             }
             let waited = py.detach(|| wait_job(&job, Wait::Run));
-            finish(py, &job, waited, None).map(|_| String::new())
+            finish(py, &job, waited, None)
         }
     }
 }
@@ -1416,8 +1391,7 @@ fn cd(py: Python, args: &[OsString]) -> PyResult<()> {
     }
     let target = match args.get(1) {
         None => home(py)?,
-        Some(a) if a == "-" => std::env::var_os("OLDPWD")
-            .ok_or_else(|| simple_error(py, "cd: OLDPWD is not set".into()))?,
+        Some(a) if a == "-" => Env.__call__(py, "OLDPWD")?,
         Some(a) => a.clone(),
     };
     let old = std::env::current_dir();

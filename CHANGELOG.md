@@ -3,6 +3,43 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.14.0 (2026-12-27)
+- **Breaking:** prsh needs Python 3.12 or newer. It was 3.11.
+- An f-string's `{}` takes commands and `${NAME}`, as any other Python code does:
+  `print(f"{$whoami} on {$(uname -n)}")`. It was a syntax error.
+- In bash, `prsh s.prsh > >(sort > log)` writes the log. Since 0.13, prsh ended `sort` as it ended
+  itself, and the log stayed empty.
+- Tab's list closes when you type past the word that it completes, with a space for example. It stayed
+  open, and Enter then put one of its files on the line: `cp notes back` could become
+  `cp notes backup.txt`.
+- `examples/completions/git.prsh` never runs an alias. With one that starts with `!`, such as
+  `wip = !git add -A`, Tab after `git wip --` ran it. If you copied this file, copy it again. It also
+  gives what a command can do: `git stash ` then Tab lists `pop`, `apply` and so on.
+- Ctrl-C ends a script also when its command catches it and then fails, as `pytest` does. The script
+  showed a traceback, and a loop around it in bash went on.
+- A block from the history runs again: Up, then Enter twice. Enter only added empty lines.
+- A script that uses up the memory it may have (`ulimit -v`) ends with an error. It hung.
+- What you type has the terminal's own color, and what you select is reversed. Both were white, hard to
+  read on a light background.
+- `~/.prsh_history`, once deleted, comes back readable only by you. It was readable by everyone.
+- Without `HOME`, as in a systemd service, `~` is the home folder that the system has for you, as in
+  bash. It was an error, and the shell kept no history. The prompt shows `~` also when `HOME` goes
+  through a link.
+- Ctrl-Z at the prompt leaves the `$ ` that prsh typed. Without it, the next command was Python.
+- Ctrl-A in a block goes after the `$ ` of an indented command, as it does elsewhere.
+- Ctrl-Y gives back what Alt-Backspace cut.
+- Tab after `cd ..` adds the `/`, and it completes Python names in any alphabet, such as `नमस्ते`.
+- Enter after `$(sort names >` waits for the file's name. It ran the line, which was an error.
+- What the commands of a completion file print isn't shown. It went over the line being typed.
+- A `sys.ps1` that shows the folder works when the folder's name isn't UTF-8.
+- `prsh -xc CODE` works, as `prsh -x -c CODE` does. It was an unknown option.
+- `PYTHONFAULTHANDLER=1` says where a script crashed, as with python3. Since 0.13, it said nothing.
+- A syntax error in a `.prsh` module shows only your lines, without those of Python's own import.
+- A script on stdin has a `__file__` (`<stdin>`), and `sys.orig_argv` isn't empty, as with python3.
+- In `"..."`, `` \` `` is a backquote, as in bash. It kept its `\`.
+- Clearer errors for `$ x = 3` and `$ print("hi")` (remove the `$`), `$ FOO=1 cmd` (write
+  `$ env FOO=1 cmd`), `$ cmd >&2` and `$ cmd |& less` (write `2>&1 |`).
+
 ## 0.13.0 (2026-12-27)
 - **Breaking:** a sign after the `$` says what Python gets, in place of a `&` or a `|` at the end of
   the command. `$(server &)` is now `$&(server)`, and `$(journalctl -f |)` is `$|(journalctl -f)`.

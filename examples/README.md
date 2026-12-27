@@ -113,7 +113,7 @@ Or only some of them, without `-P`, so that a link becomes a copy of its file:
 ### Development
 | File | Completes |
 |---|---|
-| [git](completions/git.prsh) | commands and aliases, each command's options, branches, remotes, changed files |
+| [git](completions/git.prsh) | commands and aliases, what each can do (`git stash pop`) and its options, branches, remotes, changed files |
 | [python](completions/python.prsh) | modules after `-m` (and submodules after a dot), options, and modules for pydoc |
 | [pkg-config](completions/pkg-config.prsh) | the packages it knows, options |
 | [pip](completions/pip.prsh) | commands, options, installed packages after `uninstall` and `show` |

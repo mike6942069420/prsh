@@ -1,10 +1,24 @@
 {
-  "$comment": "Python, plus prsh's `$` and `@` (README: The language). The prsh rules are injected so they also apply inside Python's brackets, but not in strings, comments, f-strings (prsh leaves those alone) or commands, which have their own.",
+  "$comment": "Python, plus prsh's `$` and `@` (README: The language). The prsh rules are injected so they also apply inside Python's brackets, but not in strings, comments, the text of f-strings or commands, which have their own. In both, Python code (an f-string's `{}`, a command's `@(...)`) is a meta.embedded.python.prsh.",
   "name": "prsh",
   "scopeName": "source.prsh",
   "patterns": [{ "include": "source.python" }],
   "injections": {
-    "L:source.prsh -string -comment -meta.fstring -(meta.embedded.shell.prsh -meta.embedded.python.prsh)": {
+    "L:source.prsh meta.fstring -string -(meta.fstring meta.embedded.python.prsh)": {
+      "patterns": [
+        {
+          "name": "meta.embedded.python.prsh",
+          "begin": "\\{(?!\\{)",
+          "end": "\\}",
+          "captures": { "0": { "name": "constant.character.format.placeholder.other.python" } },
+          "patterns": [
+            { "include": "source.python#fstring-terminator-multi" },
+            { "include": "source.python#expression" }
+          ]
+        }
+      ]
+    },
+    "L:source.prsh -string -comment -(meta.fstring -(meta.fstring meta.embedded.python.prsh)) -(meta.embedded.shell.prsh -(meta.embedded.shell.prsh meta.embedded.python.prsh))": {
       "patterns": [
         { "include": "#env" },
         { "include": "#command" },
@@ -78,7 +92,7 @@
           "begin": "\"",
           "end": "\"",
           "patterns": [
-            { "name": "constant.character.escape.prsh", "match": "\\\\[\"\\\\$@]" },
+            { "name": "constant.character.escape.prsh", "match": "\\\\[\"\\\\$@`]" },
             { "include": "#value" }
           ]
         },

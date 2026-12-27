@@ -112,6 +112,8 @@ fn scripts_match_python() {
          print(f(), M() @ M(), f\"{'a':>{4}}|\", f'$w{4}', '${HOME}', '''$ls\n@x''')",
         "x = 3\nprint(f'\\{x}', rf'''\\{{x}}''', f'''{\nx # (it's\n}''')",
         "from __future__ import annotations\ndef f(x: undefined): pass\nprint(f.__annotations__)",
+        "import os; print(os.path.isdir(os.path.dirname(os.path.abspath(__file__))), __file__)",
+        "import sys; print(sys.orig_argv[1:])",
         "import pickle\nclass A: x = 1\nprint(pickle.loads(pickle.dumps(A())).x)",
         "print(input('? '))",
         "print('\\d', 1 is 1)\nasync def f(): pass\nf()\nimport warnings; warnings.warn('careful')",
@@ -136,6 +138,8 @@ fn scripts_match_python() {
         "import os; print('x'); os.close(1)",
         "import os\nif os.fork(): os.wait()\nprint('both')",
         "import os, signal; signal.signal(10, print); os.kill(os.getpid(), 10); os.kill(os.getpid(), 15)",
+        // Not SIGXFSZ, 25.
+        "import signal; print([signal.getsignal(s) for s in range(1, 25)])",
         "class A:\n    def __del__(self): print('del')\na = A(); exit(4)",
         // It ends with its threads, except the daemon ones.
         "import atexit, threading, time; atexit.register(len)\n\
@@ -278,10 +282,15 @@ $(printf '[%s]' 'lit @n ${HOME} $(x)' "dq @(n) it's @n me@n.com" a\ b "\$\@\"\\"
     // Bash's `...` and $'...' are errors, but text in quotes or after a `\`.
     ok(
         "quoted_signs",
-        r#"$ printf '[%s]' "`a` $'b'" '`c`' \`d\$'e'"#,
-        "[`a` $'b'][`c`][`d$e]",
+        r#"$ printf '[%s]' "`a` $'b'" '`c`' \`d\$'e' "\`f\`""#,
+        "[`a` $'b'][`c`][`d$e][`f`]",
     );
     ok("continuation", "$(printf '[%s]' a\\\n  b)", "[a][b]");
+    ok(
+        "equals",
+        "$ echo == a = b ==\n$ env A=1 sh -c 'echo $A'",
+        "== a = b ==\n1\n",
+    );
     ok(
         "multiline",
         "$(printf '[%s]'\n   a # comment\n   b)\nprint()\nprint('line', __import__('inspect').currentframe().f_lineno)",
@@ -430,6 +439,11 @@ print($(printf %s ~) == ${HOME}, $(printf %s ~/x) == ${HOME} + "/x", $(printf %s
         o.err
     );
     fails("no_match", "$(ls *.nothing)", 1, "no match for *.nothing");
+    // Without `HOME`, as in a systemd service, it is the user's folder, as in bash and Python.
+    let o = output(command(&d, &["-c", "$ echo ~ ~/x\n$ cd\n$ pwd"]).env_remove("HOME"));
+    let mut bash = Command::new("bash");
+    bash.args(["-c", "echo ~ ~/x; cd ~; pwd -P"]);
+    assert_eq!(o, output(bash.env_remove("HOME")));
     // As in bash, nothing in a folder that the user can't read.
     let code = "import os\nos.makedirs('d/private', 0)\n\
                 try: $(echo d/**)\nfinally: os.chmod('d/private', 0o700)";
@@ -682,7 +696,7 @@ fn numbers_in_redirections() {
         "$(echo hey 2>&1x)",
         "$(echo hey 2>&10)",
     ] {
-        fails("fd_to_fd", code, 1, ">& is not supported (only 2>&1 is)");
+        fails("fd_to_fd", code, 1, "(only 2>&1 is): use print(text, file=");
     }
 }
 
@@ -1022,6 +1036,20 @@ asyncio.run(main())";
             "",
             130,
         ),
+        // As `pytest`, or `docker compose up`, which then fail.
+        (
+            "$ sh -c 'trap \"exit 2\" INT; kill -INT 0; sleep 5'".into(),
+            "",
+            130,
+        ),
+        // As `systemctl stop`: what the script's handler raises comes before the command's failure.
+        (
+            "import signal\nsignal.signal(signal.SIGTERM, lambda *_: exit(5))\n\
+             $ sh -c 'kill 0; sleep 5'"
+                .into(),
+            "",
+            5,
+        ),
         (
             handler("lambda *_: print('handler')") + killed,
             "handler\n",
@@ -1106,9 +1134,9 @@ def state_after(times):
     memory = mallinfo()
     return memory.used + memory.mapped, sys.getallocatedblocks(), len(os.listdir("/proc/self/fd")), len(children)
 state_after(60)
-states = [state_after(60) for _ in range(4)]
+states = [state_after(60) for _ in range(10)]
 grown = [[b - a for a, b in zip(*two)] for two in zip(states, states[1:])]
-# What grows once isn't a leak: a leak shows each time.
+# A leak shows each time. What Python keeps for later may grow in the first five rounds.
 bytes, objects, files, children = map(min, zip(*grown))
 if bytes >= 16 * 60 or objects >= 60 or files > 0 or children > 0:
     exit(f"{grown}")
@@ -1441,6 +1469,16 @@ fn runs(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z"))
 }
 
+/// `PYTHONFAULTHANDLER=1` says where a script crashed, as with python3.
+#[test]
+fn where_it_crashed() {
+    let d = dir_with("crashed", &[("s.py", "import ctypes\nctypes.string_at(0)")]);
+    let o = output(command(&d, &["s.py"]).env("PYTHONFAULTHANDLER", "1"));
+    assert_eq!(o.code, 128 + libc::SIGSEGV);
+    let line = format!("File \"{}\", line 2 in <module>", d.join("s.py").display());
+    assert!(o.err.contains(&line), "{}", o.err);
+}
+
 /// A job that refuses to end is told once, and killed after 10 s, whatever signals prsh gets
 /// meanwhile. So is what it started, also when its parent has ended. Nothing is said of a job that
 /// `kill()` has told. One that prsh may not signal, such as another user's, stays.
@@ -1528,6 +1566,24 @@ for job in jobs: job.kill()
         (o.out.as_str(), o.err.as_str(), o.code),
         ("0\n-15\n[True, True]\n", "", 0)
     );
+}
+
+/// What prsh's caller started goes on: in bash, `prsh s.prsh > >(sort > f)` makes `sort` a child of
+/// prsh, and `sort` writes once prsh has ended, also when a signal ends it. The job ends.
+#[test]
+fn a_child_of_the_caller_goes_on() {
+    for (end, code) in [("", 0), ("os.kill(os.getpid(), 15)", 128 + 15)] {
+        let d = dir("caller");
+        let script = format!("import os\nprint('b\\na', flush=True)\n$&(sleep 30)\n{end}");
+        let mut c = Command::new("bash");
+        c.args(["-c", "\"$@\" > >(sort > sorted; echo > over)", "bash"]);
+        c.args([env!("CARGO_BIN_EXE_prsh"), "-c", &script]);
+        let time = Instant::now();
+        let o = output(c.current_dir(&d).env("HOME", &d));
+        text_in(&d, "over");
+        assert_eq!((text_in(&d, "sorted").as_str(), o.code), ("a\nb\n", code));
+        assert!(time.elapsed().as_secs() < 5);
+    }
 }
 
 /// Without the files in `/proc` that prsh needs to end the rest, it ends at once, and the kernel
@@ -1854,6 +1910,19 @@ fn a_quote_in_an_fstring_format() {
     ok("fstring_date", code, "Jan'26   5 a:b '02'\nhi\n");
 }
 
+/// The fields of an f-string take commands, as any Python code, also those in its format. The rest
+/// of it is text.
+#[test]
+fn commands_in_an_fstring() {
+    let code = r#"n = 4
+print(f"{$(echo "a  b")!r:>8}|{$echo!r:>{$(echo @n)}}|{${0}[1]}|{$?(false)}|{{$n}}|{n:$>3}|{'$n'}")
+print(f'''{
+  $(echo it\'s)  # it's
+} {$!(echo out).out}''', $(echo end))"#;
+    let out = "  'a  b'|  ''|c|False|{$n}|$$4|$n\nit's out end\n";
+    ok("fstring", code, out);
+}
+
 #[test]
 fn syntax_errors_show_the_users_line() {
     for (code, msg) in [
@@ -1865,13 +1934,18 @@ fn syntax_errors_show_the_users_line() {
         ("$ ls; pwd", "    $ ls; pwd\n        ^"),
         ("x = $", "expected a name, a ( or a space after $\n"),
         ("$?./run", "expected a name, a ( or a space after $?\n"),
-        ("print($ ls)", "unexpected ) (quote it, or"),
+        ("print($ ls)", "    print($ ls)\n              ^"),
         (
             "if $? true: pass",
             "expected ':' (put the command in brackets when more follows it)\n",
         ),
         ("if $?(true)\n    pass", "expected ':'\n"),
+        ("if $?(nc -z db:5432)\n    pass", "expected ':'\n"),
+        ("while $? true:\n    pass", "in brackets when more follows"),
         ("$ ls &> f", "&> is not supported: write > file 2>&1\n"),
+        ("$ ls |& cat", "|& is not supported: write 2>&1 |\n"),
+        ("$ A=1 env", "or env X=1 cmd\n"),
+        ("$ x = $(touch f)", "write x = 1 without the $"),
         ("$ diff <(ls) f", "<(...) is not supported: write to a file"),
         ("$ tee >(cat)", ">(...) is not supported: write to a file"),
         ("$ echo x`date`", "`...` is not supported: write $(...)\n"),
@@ -1887,14 +1961,17 @@ fn syntax_errors_show_the_users_line() {
             "for its lines as they come, start it with $|",
         ),
         ("$(echo 'open)", "missing ' to close"),
-        ("$(echo (a))", "unexpected ( (quote it)"),
+        ("$(echo (a))", "unexpected bracket (quote it, "),
+        ("$ print('hi')", "remove the $ for Python, "),
+        ("if $? true: print(1)", "or use $(...) when more follows)"),
         ("$(echo >)", "missing file name after redirection"),
         ("$(echo a > # f\n)", "missing file name after redirection"),
         ("${}", "expected ${NAME}"),
         ("x = 1\ny = $(ls) +", "y = $(ls) +"),
-        // An f-string's {} is Python's: prsh doesn't rewrite it.
-        ("print(f\"{${0}}\")", "f-string"),
-        ("print(f\"{$(date)}\")", "f-string"),
+        (
+            "print(f\"{$}\")",
+            "expected a name, a ( or a space after $\n",
+        ),
         (
             "$(echo hi)print(1)",
             "    $(echo hi)print(1)\nSyntaxError: invalid syntax\n",
@@ -1990,7 +2067,7 @@ $&(sleep 0.1)
     fails("cd_redirected", "$(cd / > f)", 1, cant);
     fails("cd_two", "$(cd a b)", 1, "cd: too many arguments");
     let nowhere = "${OLDPWD} = None\n$(cd -)";
-    fails("cd_nowhere", nowhere, 1, "cd: OLDPWD is not set");
+    fails("cd_nowhere", nowhere, 1, "${OLDPWD} is not set");
 }
 
 /// `cd ..` goes to the folder that holds the current one, as Python's `os.chdir`. After a link, bash
@@ -2038,7 +2115,7 @@ fn script_files_stdin_and_imports() {
     assert_eq!(o.out, format!("prsh {}\n", env!("CARGO_PKG_VERSION")));
     for (args, msg) in [
         (&["-y"][..], "prsh: unknown option -y\nusage: "),
-        (&["-xy"], "prsh: unknown option -xy\nusage: "),
+        (&["-xy"], "prsh: unknown option -y\nusage: "),
         (&["-c"], "prsh: -c needs CODE\nusage: "),
         (&["-x", "-c"], "prsh: -c needs CODE\nusage: "),
         // The shell `-i` starts needs one, and nothing runs before that's known.
@@ -2148,6 +2225,8 @@ $(cd .)";
     // Options come before the rest, apart or together. What follows belongs to the script.
     let o = run_in(&d, &["-x", "-c", "import sys; print(sys.argv)", "-x"], "");
     assert_eq!((o.out.as_str(), o.err.as_str()), ("['-c', '-x']\n", ""));
+    let o = run_in(&d, &["-xc", "$ echo @(${1})", "a"], "");
+    assert_eq!((o.out.as_str(), o.err.as_str()), ("a\n", "+ echo a\n"));
     let o = run_in(&d, &["-x", "-", "a"], "$(echo @(${0}) @(${1}))");
     assert_eq!((o.out.as_str(), o.err.as_str()), ("- a\n", "+ echo - a\n"));
     // `--no-completions` goes with them (and isn't `-i`, though it has an i).
@@ -2218,6 +2297,7 @@ fn prsh_modules() {
     );
     let o = run_in(&d, &["-c", "import broken"], "");
     assert!(o.err.contains("broken.prsh\", line 2") && o.err.contains("&& is not supported"));
+    assert_eq!(o.err.matches("File \"").count(), 2, "{}", o.err); // no line of Python's own imports
     // Their translation isn't cached: a newer prsh may translate them differently.
     let cached: Vec<_> = std::fs::read_dir(d.join("__pycache__"))
         .unwrap()
@@ -2557,7 +2637,17 @@ fn a_folder_that_is_not_utf8() {
 fn a_line_too_big_for_memory() {
     let code = "import resource\nresource.setrlimit(resource.RLIMIT_AS, (400 << 20, -1))\n\
                 for line in $|(cat /dev/zero): print(line)";
-    fails("big_line", code, 1, "MemoryError: out of memory");
+    fails("big_line", code, 1, "MemoryError\n");
+}
+
+/// A script that fills the memory it may use ends, as in Python.
+#[test]
+fn a_script_that_fills_memory() {
+    let code = "import resource, signal\nsignal.alarm(20)\n\
+                resource.setrlimit(resource.RLIMIT_AS, (400 << 20, -1))\n\
+                x = []\nwhile True: x.append(bytes(100))";
+    let o = prsh("fills_memory", code);
+    assert_ne!(o.code, 128 + libc::SIGALRM, "it still ran after 20 seconds");
 }
 
 /// Tab after `kill` lists the user's processes, also when one ends meanwhile.

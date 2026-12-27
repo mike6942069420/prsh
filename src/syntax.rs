@@ -10,7 +10,7 @@
 //! nested `$...`), and once at run time by `parse`, which gets the slot values from Python in
 //! the same order.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use unicode_ident::{is_xid_continue, is_xid_start};
 
@@ -41,30 +41,11 @@ pub struct Word {
     at: Range<usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RedirKind {
-    In,
-    HereStr,
-    Out,
-    Append,
-    Err,
-    ErrAppend,
-    ErrToOut,
-}
-
-/// How they are written, a longer one before those it starts with.
-pub const REDIRECTIONS: [(&str, RedirKind); 7] = [
-    ("2>&1", RedirKind::ErrToOut),
-    ("2>>", RedirKind::ErrAppend),
-    ("2>", RedirKind::Err),
-    ("<<<", RedirKind::HereStr),
-    ("<", RedirKind::In),
-    (">>", RedirKind::Append),
-    (">", RedirKind::Out),
-];
+/// How redirections are written, a longer one before those it starts with.
+const REDIRECTIONS: [&str; 7] = ["2>&1", "2>>", "2>", "<<<", "<", ">>", ">"];
 
 /// What other shells have, and what to write instead. A longer one is before those it starts with.
-const UNSUPPORTED: [(&str, &str); 10] = [
+const UNSUPPORTED: [(&str, &str); 11] = [
     (
         "||",
         "|| is not supported: test the command with $? in Python instead",
@@ -74,23 +55,23 @@ const UNSUPPORTED: [(&str, &str); 10] = [
         "&& is not supported: write one command per line, a failure stops the rest",
     ),
     ("&>", "&> is not supported: write > file 2>&1"),
+    ("|&", "|& is not supported: write 2>&1 |"),
     ("<(", "<(...) is not supported: write to a file first"),
     (">(", ">(...) is not supported: write to a file first"),
     ("`", "`...` is not supported: write $(...)"),
     ("&", "to run it in the background, start it with $&"),
     (";", "; is not supported: write one command per line"),
-    ("(", "unexpected ( (quote it)"),
-    (
-        ")",
-        "unexpected ) (quote it, or write the command in $(...) when more follows)",
-    ),
+    ("(", BRACKET),
+    (")", BRACKET),
 ];
+const BRACKET: &str =
+    "unexpected bracket (quote it, remove the $ for Python, or use $(...) when more follows)";
 
 #[derive(Debug, Default)]
 pub struct Cmd {
     pub words: Vec<Word>,
-    /// Each with its file, or an empty word for `2>&1`.
-    pub redirs: Vec<(RedirKind, Word)>,
+    /// Each as it is written (`>`), with its file, or an empty word for `2>&1`.
+    pub redirs: Vec<(&'static str, Word)>,
 }
 
 /// What a text ends in the middle of, for Tab.
@@ -116,9 +97,7 @@ type Res<T> = Result<T, SynErr>;
 
 /// Rewrites prsh source into Python source with the same number of lines.
 pub fn translate(src: &str) -> Res<String> {
-    let mut out = String::with_capacity(src.len() + 16);
-    Sc::new(src).py(0, false, &mut out)?;
-    Ok(out)
+    Sc::new(src).code(0, None).map(|(_, code)| code)
 }
 
 /// Parses the text of a shell block at run time.
@@ -131,27 +110,22 @@ pub fn cursor(text: &str) -> Cursor {
     let cell = OnceCell::new();
     let mut sc = Sc::new(text);
     sc.cursor = Some(&cell);
-    let _ = sc.py(0, false, &mut String::new());
+    let _ = sc.py(0, None);
     cell.into_inner().unwrap_or(Cursor::Nothing)
 }
 
 /// The last word of the last command in `code` (up to an error), as written, for Alt-.
 pub fn last_word(code: &str) -> Option<&str> {
     let sc = Sc::new(code);
-    let _ = sc.py(0, false, &mut String::new());
-    let (start, end) = sc.last.get();
-    (start < end).then(|| &code[start..end])
+    let _ = sc.py(0, None);
+    Some(sc.last.get()).filter(|word| !word.is_empty())
 }
 
 /// 1-based line and column of a byte position. The column counts characters, as Python's do.
 pub fn line_col(src: &str, pos: usize) -> (usize, usize) {
-    let before = &src[..pos.min(src.len())];
-    let line = before.matches('\n').count() + 1;
-    let col = before[before.rfind('\n').map_or(0, |i| i + 1)..]
-        .chars()
-        .count()
-        + 1;
-    (line, col)
+    let before = &src[..pos];
+    let line = before.rsplit('\n').next().unwrap_or("");
+    (before.matches('\n').count() + 1, line.chars().count() + 1)
 }
 
 fn starts_name(c: char) -> bool {
@@ -164,12 +138,7 @@ pub fn is_name(text: &str) -> bool {
 }
 
 /// Characters that end a shell word.
-fn is_term(c: u8) -> bool {
-    matches!(
-        c,
-        b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' | b'`'
-    )
-}
+const ENDS: &[u8] = b" \t\n|&;<>()`";
 
 /// A Python string literal for `s`, on a single line.
 fn py_str(s: &str) -> String {
@@ -181,7 +150,7 @@ fn py_str(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\n' => o.push_str("\\n"),
             '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\x7f' => o.push_str(&format!("\\x{:02x}", c as u32)),
+            c if c.is_ascii_control() => o.push_str(&format!("\\x{:02x}", c as u32)),
             c => o.push(c),
         }
     }
@@ -192,16 +161,9 @@ fn py_str(s: &str) -> String {
 /// The Python call for a shell block. Newlines of the original text that are not already inside
 /// the slot expressions are added before the closing paren, so line numbers stay the same.
 fn sh_call(sign: &str, text: &str, slots: &[String]) -> String {
-    let mut o = format!("__prsh_sh__(\"{sign}\", {}", py_str(text));
-    let mut lines = text.matches('\n').count();
-    for s in slots {
-        o.push_str(", ");
-        o.push_str(s);
-        lines = lines.saturating_sub(s.matches('\n').count());
-    }
-    o.extend(std::iter::repeat_n('\n', lines));
-    o.push(')');
-    o
+    let slots: String = slots.iter().map(|code| format!(", {code}")).collect();
+    let lines = "\n".repeat(text.matches('\n').count() - slots.matches('\n').count());
+    format!("__prsh_sh__(\"{sign}\", {}{slots}{lines})", py_str(text))
 }
 
 struct Sc<'a> {
@@ -209,8 +171,10 @@ struct Sc<'a> {
     b: &'a [u8],
     /// Where to note what the text ends in the middle of, when that is wanted.
     cursor: Option<&'a OnceCell<Cursor>>,
-    /// Where the last word read is.
-    last: Cell<(usize, usize)>,
+    /// The last word read, as written.
+    last: Cell<&'a str>,
+    /// The `$` constructs of the Python code being read, each with the code that takes its place.
+    found: RefCell<Vec<(Range<usize>, String)>>,
 }
 
 impl<'a> Sc<'a> {
@@ -220,6 +184,7 @@ impl<'a> Sc<'a> {
             b: s.as_bytes(),
             cursor: None,
             last: Cell::default(),
+            found: RefCell::default(),
         }
     }
 
@@ -249,20 +214,19 @@ impl<'a> Sc<'a> {
         })
     }
 
-    /// The first position from `i` where `stop` is true, or the end.
-    fn find(&self, i: usize, stop: impl Fn(usize) -> bool) -> usize {
-        (i..self.b.len()).find(|&j| stop(j)).unwrap_or(self.b.len())
+    /// Where the first character from `i` that `stop`s is, or the end.
+    fn find(&self, i: usize, stop: impl Fn(char) -> bool) -> usize {
+        self.s[i..].find(stop).map_or(self.b.len(), |n| i + n)
     }
 
     /// The end of the name at `i`.
     fn name(&self, i: usize) -> usize {
-        let len = self.s[i..].find(|c| !is_xid_continue(c));
-        len.map_or(self.b.len(), |len| i + len)
+        self.find(i, |c| !is_xid_continue(c))
     }
 
     /// The end of the comment at `i`.
     fn comment(&self, i: usize) -> usize {
-        let end = self.find(i, |j| self.b[j] == b'\n');
+        let end = self.find(i, |c| c == '\n');
         self.note(end, || Cursor::Nothing);
         end
     }
@@ -275,24 +239,36 @@ impl<'a> Sc<'a> {
 
     // ---------------------------------------------------------------- Python level
 
-    /// Copies Python code to `out`, rewriting `$` constructs. With `paren`, stops at the `)`
-    /// closing an `@(` and returns its position. Otherwise runs to the end of the input.
-    fn py(&self, mut i: usize, paren: bool, out: &mut String) -> Res<usize> {
+    /// Where the Python code at `i` ends (see `py`), and that code with its `$` constructs replaced.
+    fn code(&self, i: usize, end: Option<u8>) -> Res<(usize, String)> {
+        let around = self.found.take(); // those of the code that this one is in
+        let end = self.py(i, end)?;
+        let (mut code, mut from) = (String::new(), i);
+        for (at, new) in self.found.replace(around) {
+            code = code + &self.s[from..at.start] + &new;
+            from = at.end;
+        }
+        Ok((end, code + &self.s[from..end]))
+    }
+
+    /// Reads Python code up to `end`: the `)` that closes an `@(`, the `}` of an f-string's field
+    /// (or the `:` before its format), or `None`, the end of the input. Returns where it ends.
+    fn py(&self, mut i: usize, end: Option<u8>) -> Res<usize> {
         let start = i;
-        let mut copied = i;
         let mut depth = 0usize;
-        let mut stmt = !paren; // at the start of a statement
+        let field = end == Some(b'}');
+        let mut stmt = end.is_none(); // at the start of a statement
         let mut lambdas = 0; // whose parameters the next `:` ends, not a block's header
         loop {
             if self.eof(i) {
                 self.note(i, || Cursor::Python);
-                if paren {
+                if end == Some(b')') {
                     return self.err("missing ) to close @(", start - 2, true);
                 }
-                out.push_str(&self.s[copied..]);
                 return Ok(i);
             }
             match self.b[i] {
+                c if depth == 0 && (end == Some(c) || field && c == b':') => return Ok(i),
                 b'#' => i = self.comment(i),
                 b'\'' | b'"' => {
                     i = self.string(i, false)?;
@@ -301,7 +277,7 @@ impl<'a> Sc<'a> {
                 b'\\' if self.at(i + 1) == b'\n' => i += 2,
                 b'\n' => {
                     i += 1;
-                    if depth == 0 && !paren {
+                    if depth == 0 && end.is_none() {
                         stmt = true;
                     }
                 }
@@ -312,10 +288,6 @@ impl<'a> Sc<'a> {
                     stmt = false;
                 }
                 b')' | b']' | b'}' => {
-                    if depth == 0 && paren && self.b[i] == b')' {
-                        out.push_str(&self.s[copied..i]);
-                        return Ok(i);
-                    }
                     depth = depth.saturating_sub(1);
                     i += 1;
                     stmt = false;
@@ -326,15 +298,13 @@ impl<'a> Sc<'a> {
                 }
                 b':' => {
                     i += 1;
-                    stmt = depth == 0 && !paren && self.at(i) != b'=' && lambdas == 0;
+                    stmt = depth == 0 && end.is_none() && self.at(i) != b'=' && lambdas == 0;
                     lambdas -= u32::from(depth == 0 && lambdas > 0);
                 }
                 b'$' => {
-                    out.push_str(&self.s[copied..i]);
                     let (end, code) = self.dollar(i, stmt)?;
-                    out.push_str(&code);
+                    self.found.borrow_mut().push((i..end, code));
                     i = end;
-                    copied = i;
                     stmt = false;
                 }
                 _ => {
@@ -378,32 +348,21 @@ impl<'a> Sc<'a> {
                     return Ok(j + if triple { 3 } else { 1 });
                 }
                 b'{' if fstring && self.at(j + 1) == b'{' => j += 2,
-                b'{' if fstring => j = self.fstring_field(j + 1)?,
+                b'{' if fstring => j = self.field(j + 1)?,
                 _ => j += 1,
             }
         }
     }
 
-    /// Skips an f-string replacement field (after its `{`) and returns the position after its `}`.
-    fn fstring_field(&self, mut j: usize) -> Res<usize> {
-        let mut depth = 0usize;
-        let mut format = false; // after its `:`: text, with fields of its own
+    /// Skips an f-string's field, after its `{`: Python, then maybe a format, which is text with
+    /// fields of its own. Returns the position after its `}`.
+    fn field(&self, i: usize) -> Res<usize> {
+        let mut j = self.py(i, Some(b'}'))?;
         while !self.eof(j) {
             j = match self.b[j] {
-                b'}' if depth == 0 => return Ok(j + 1),
-                b'{' if format => self.fstring_field(j + 1)?,
-                _ if format => j + 1,
-                b'\'' | b'"' => self.string(j, false)?,
-                b'#' => self.comment(j),
-                c => {
-                    match c {
-                        b':' => format = depth == 0,
-                        b'(' | b'[' | b'{' => depth += 1,
-                        b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                        _ => {}
-                    }
-                    self.name_or_string(j)?
-                }
+                b'}' => return Ok(j + 1),
+                b'{' => self.field(j + 1)?,
+                _ => j + 1,
             };
         }
         Ok(j)
@@ -437,13 +396,13 @@ impl<'a> Sc<'a> {
                     let msg = format!("expected a name, a ( or a space after ${sign}");
                     return self.err(msg, d, false);
                 }
-                self.last.set((d, end));
+                self.last.set(&self.s[d..end]);
                 (d..end, end, Vec::new())
             }
         };
         // Alone (then only spaces or a comment until the end of the statement), it gives Python
         // nothing: its output goes to the terminal.
-        let k = self.find(after, |j| !matches!(self.b[j], b' ' | b'\t'));
+        let k = self.find(after, |c| c != ' ' && c != '\t');
         let alone = stmt && (self.eof(k) || matches!(self.b[k], b'\n' | b'#' | b';'));
         let sign = match sign {
             "" | "|" if alone => "",
@@ -490,8 +449,14 @@ impl<'a> Sc<'a> {
             if let Some((_, msg)) = UNSUPPORTED.iter().find(|(op, _)| rest.starts_with(op)) {
                 return self.err(*msg, i, false);
             }
+            // `FOO=1 make`, or a line of Python after the `$ ` that the prompt typed.
+            let sets = |end| end > i && ["=", " = "].iter().any(|op| self.s[end..].starts_with(op));
+            if cmd.words.is_empty() && sets(self.name(i)) {
+                let msg = "to set a variable, write x = 1 without the $, or env X=1 cmd";
+                return self.err(msg, i, false);
+            }
             // Where a redirection starts, after its number (`2>`).
-            let op = self.find(i, |j| !self.b[j].is_ascii_digit());
+            let op = self.find(i, |c| !c.is_ascii_digit());
             if self.b[i] == b'|' {
                 if cmd.words.is_empty() {
                     return self.err("missing command before |", i, false);
@@ -542,17 +507,17 @@ impl<'a> Sc<'a> {
     ) -> Res<usize> {
         i += usize::from(self.s[i..].starts_with("1>")); // `1>` is `>`
         let rest = &self.s[i..];
-        let Some(&(op, kind)) = REDIRECTIONS.iter().find(|(op, _)| rest.starts_with(op)) else {
+        let Some(op) = REDIRECTIONS.into_iter().find(|op| rest.starts_with(op)) else {
             return self.err("only 1> and 2> can have a number", i, false);
         };
-        const NO_DUP: &str = ">& is not supported (only 2>&1 is)";
+        const NO_DUP: &str = ">& is not supported (only 2>&1 is): use print(text, file=sys.stderr)";
         let j = i + op.len();
-        let (start, file, missing) = match (kind, self.at(j)) {
-            (RedirKind::In, b'<') => {
+        let (start, file, missing) = match (op, self.at(j)) {
+            ("<", b'<') => {
                 let msg = "<< is not supported: use <<< with a Python string";
                 return self.err(msg, i, false);
             }
-            (RedirKind::ErrToOut, _) => {
+            ("2>&1", _) => {
                 self.note(j, || Cursor::Nothing);
                 (j, false, NO_DUP) // its word ends here: `2>&1x` isn't one
             }
@@ -565,10 +530,10 @@ impl<'a> Sc<'a> {
         };
         let word = self.word(start, cmd, file, slots)?;
         if word.parts.is_empty() == file {
-            return self.err(missing, start, false);
+            return self.err(missing, start, end == Some(b')') && self.eof(start));
         }
         let after = word.at.end;
-        cmd.redirs.push((kind, word));
+        cmd.redirs.push((op, word));
         Ok(after)
     }
 
@@ -577,7 +542,7 @@ impl<'a> Sc<'a> {
         let mut parts = Vec::new();
         let mut open = None; // where the quote that `i` is in starts
         let mut i = start;
-        while !self.eof(i) && (open.is_some() || !is_term(self.b[i])) {
+        while !self.eof(i) && (open.is_some() || !ENDS.contains(&self.b[i])) {
             let (next, quoted) = (self.at(i + 1), open.is_some());
             match self.b[i] {
                 b'$' if !quoted && next == b'\'' => {
@@ -602,14 +567,14 @@ impl<'a> Sc<'a> {
                     i += 1;
                 }
                 b'\'' if !quoted => {
-                    let end = self.find(i + 1, |j| self.b[j] == b'\'');
+                    let end = self.find(i + 1, |c| c == '\'');
                     add_text(&mut parts, &self.s[i + 1..end], true);
                     open = self.eof(end).then_some(i);
                     i = end + usize::from(open.is_none());
                 }
                 b'\\' if next == b'\n' => i += 2,
-                // In `"..."`, only before a character that is special there: else it is text.
-                b'\\' if !quoted || matches!(next, b'"' | b'\\' | b'$' | b'@') => {
+                // In `"..."`, only before a character that is special there (as in bash, plus `@`).
+                b'\\' if !quoted || matches!(next, b'"' | b'\\' | b'$' | b'@' | b'`') => {
                     let c = self.char_at(i + 1);
                     add_text(&mut parts, c, true);
                     open = open.or(c.is_empty().then_some(i));
@@ -632,7 +597,7 @@ impl<'a> Sc<'a> {
             Cursor::Word { start, words, file }
         });
         if i > start {
-            self.last.set((start, i));
+            self.last.set(&self.s[start..i]);
         }
         match open.map(|q| (q, self.b[q])) {
             None => Ok(word),
@@ -669,10 +634,8 @@ impl<'a> Sc<'a> {
             self.note(end, || Cursor::Name);
             return Ok((end, self.s[i + 1..end].into()));
         }
-        let mut code = String::from("(");
-        let close = self.py(i + 2, true, &mut code)?;
-        code.push(')');
-        Ok((close + 1, code))
+        let (close, code) = self.code(i + 2, Some(b')'))?;
+        Ok((close + 1, format!("({code})")))
     }
 }
 
@@ -733,6 +696,8 @@ mod tests {
             ("$ ls | &", 7, false),
             ("$ | a", 2, false),
             ("$ a & b", 4, false),
+            ("$ A=1 b", 2, false),
+            ("$ a | b = $(c)", 6, false),
             ("$ a &", 4, false),
             ("$ 'a", 2, true),
             ("$ a \\", 4, true),
@@ -978,6 +943,7 @@ mod tests {
             ("$*(git sta", "sta", &["git", "sta"]),
             ("$! git sta", "sta", &["git", "sta"]),
             ("$ ./r", "./r", &["./r"]),
+            ("f'{$(ls", "ls", &["ls"]),
             ("$(ls @(f(1)) sr", "sr", &["ls", "@(f(1))", "sr"]),
             ("$(ls @(x)y", "@(x)y", &["ls", "@(x)y"]),
             // A comment ends with its line. A `#` in a word starts none.
@@ -1019,6 +985,7 @@ mod tests {
             "$(ls) + le",
             "$(ls @(os.pa",
             "$(ls \"@(os.pa",
+            "f'{x:{os.pa",
         ] {
             assert_eq!(cursor(text), Cursor::Python, "{text}");
         }
@@ -1042,7 +1009,7 @@ mod tests {
             "'$(ls",
             "'\\' $(ls",
             "'''\n$(ls",
-            "f'{$(ls",
+            "f'{x:$(ls",
             "x  # $(ls",
             "$(git # sta",
             "$(ls; l",
@@ -1138,6 +1105,7 @@ mod tests {
             ("$(echo @(x", 7, true),
             ("$(ls 2>&1x)", 9, false),
             ("$(ls > # x\n)", 11, false),
+            ("$(ls >", 6, true), // the file may be on the next line
             ("$()", 2, false),
             ("$(sleep 5 &)", 10, false),
             ("$(> f)", 5, false),
@@ -1169,7 +1137,7 @@ mod tests {
         let word = &p[0].words[1];
         assert_eq!(word.parts, [Part::Lit("~/*.rs".into(), false)]);
         assert_eq!(p[1].redirs.len(), 2);
-        assert_eq!(p[1].redirs[1].0, RedirKind::ErrToOut);
+        assert_eq!(p[1].redirs[1].0, "2>&1");
         let p = parse("echo \"a ${HOME} @(x) @y\" 'b' c\\ d nix#x # comment").unwrap();
         let w = &p[0].words;
         assert_eq!(w.len(), 5);

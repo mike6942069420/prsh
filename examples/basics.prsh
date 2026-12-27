@@ -10,7 +10,7 @@ print("kernel:", kernel)
 
 # In brackets, Python can go on after it. A command without arguments needs none.
 system, machine = $(uname -sm).split()
-print(system, "on", machine, "in", $pwd)
+print(f"{system} on {machine}, in {$pwd}")
 
 # $* gives its lines, in a list.
 print(len($*ls), "entries here")

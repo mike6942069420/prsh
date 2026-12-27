@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{LazyLock, Mutex, OnceLock};
+use unicode_ident::is_xid_continue;
 
 /// Cleared by `--no-completions`: completion files are never looked for.
 pub static FILES: AtomicBool = AtomicBool::new(true);
@@ -44,12 +45,9 @@ impl Completer for Shell {
             Cursor::Command(start) => {
                 let mut names = commands(&before[start..]);
                 names.retain(|name| syntax::is_name(name));
-                (start, suggestions(names))
+                (start, suggestions(names, &before[start..]))
             }
-            // A bare `@`: the session's own names.
-            Cursor::Word { start, .. } if &before[start..] == "@" => {
-                (pos, suggestions(own_names()))
-            }
+            Cursor::Word { start, .. } if &before[start..] == "@" => python_names(before),
             Cursor::Word { start, words, file } => {
                 let word = words.last().map_or("", |w| w);
                 let found = if file {
@@ -59,10 +57,7 @@ impl Completer for Shell {
                 };
                 let found = match found {
                     Found::Files(kind) => files(word, kind),
-                    Found::Words(mut found) => {
-                        found.retain(|w| w.starts_with(word));
-                        suggestions(found)
-                    }
+                    Found::Words(found) => suggestions(found, word),
                 };
                 (start, found)
             }
@@ -178,16 +173,11 @@ fn function(py: Python, name: &str) -> PyResult<Option<Py<PyAny>>> {
         .map(|d| d.join(format!("{name}.prsh")))
         .find(|p| p.is_file());
     let f = path.map(|path| load(py, &path)).transpose();
-    if let Err(e) = &f
-        && e.is_instance_of::<PyKeyboardInterrupt>(py)
-    {
-        return f;
-    }
-    let kept = f
-        .as_ref()
-        .ok()
-        .and_then(|f| f.as_ref())
-        .map(|f| f.clone_ref(py));
+    let kept = match &f {
+        Err(e) if e.is_instance_of::<PyKeyboardInterrupt>(py) => return f,
+        Ok(Some(f)) => Some(f.clone_ref(py)),
+        _ => None,
+    };
     lock(&LOADED).loaded.insert(name.to_string(), kept);
     f
 }
@@ -200,7 +190,7 @@ fn folders() -> Vec<PathBuf> {
     let config = var("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")));
+        .or_else(|| std::env::home_dir().map(|h| h.join(".config")));
     let data = var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     config
         .into_iter()
@@ -273,16 +263,16 @@ fn executable(m: &std::fs::Metadata) -> bool {
 /// their names, colored like `ls` does (`LS_COLORS`).
 fn files(path: &str, kind: Kind) -> Vec<Suggestion> {
     let (dir, prefix) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
-    let home = std::env::var("HOME").unwrap_or_default();
     let real = match dir.strip_prefix("~/") {
-        Some(rest) => format!("{home}/{rest}"),
-        None => dir.to_string(),
+        Some(rest) => std::env::home_dir().unwrap_or_default().join(rest),
+        None => Path::new(".").join(dir),
     };
-    let Ok(entries) = std::fs::read_dir(if real.is_empty() { "." } else { &real }) else {
+    let Ok(entries) = std::fs::read_dir(real) else {
         return Vec::new();
     };
     let colors = LsColors::from_env().unwrap_or_default();
-    let mut found = Vec::new();
+    let up = (prefix == "..").then(|| format!("{path}/")); // `entries` leaves it out
+    let mut found = suggestions(up.into_iter().collect(), "");
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         // `~` alone would be the home directory.
@@ -318,8 +308,10 @@ fn files(path: &str, kind: Kind) -> Vec<Suggestion> {
     found
 }
 
-/// Sorted, without duplicates, escaped for the shell. The menu shows them as they are.
-fn suggestions(mut names: Vec<String>) -> Vec<Suggestion> {
+/// Those that start with `typed`, sorted, without duplicates, escaped for the shell. The menu shows
+/// them as they are.
+fn suggestions(mut names: Vec<String>, typed: &str) -> Vec<Suggestion> {
+    names.retain(|name| name.starts_with(typed));
     names.sort();
     names.dedup();
     names
@@ -334,11 +326,8 @@ fn suggestions(mut names: Vec<String>) -> Vec<Suggestion> {
 
 /// Builtins and executables on PATH starting with `prefix`.
 fn commands(prefix: &str) -> Vec<String> {
-    let mut names: Vec<String> = run::BUILTINS
-        .iter()
-        .filter(|n| n.starts_with(prefix))
-        .map(|n| n.to_string())
-        .collect();
+    let mut names = run::BUILTINS.map(String::from).to_vec();
+    names.retain(|name| name.starts_with(prefix));
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -355,26 +344,13 @@ fn commands(prefix: &str) -> Vec<String> {
     names
 }
 
-/// The names the session defined (`__main__`'s), without those starting with `_`: for a bare `@`.
-fn own_names() -> Vec<String> {
-    Python::attach(|py| {
-        let names: Vec<String> = py
-            .import("__main__")
-            .and_then(|m| m.dict().keys().extract())
-            .unwrap_or_default();
-        names.into_iter().filter(|n| !n.starts_with('_')).collect()
-    })
-}
-
-/// Python names (or attributes after a dot) starting with the word before the cursor.
+/// Python names (or attributes after a dot) starting with the word before the cursor. After a bare
+/// `@`, only the session's own names.
 fn python_names(before: &str) -> (usize, Vec<Suggestion>) {
-    let start = before
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '.'))
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let word = &before[start..];
-    if word.is_empty() || word.starts_with('.') {
+    let start = before.trim_end_matches(|c| is_xid_continue(c) || c == '.');
+    let word = &before[start.len()..];
+    let own = before.ends_with('@');
+    if word.is_empty() && !own || word.starts_with('.') {
         return (before.len(), Vec::new());
     }
     let (object, name) = word.rsplit_once('.').unwrap_or(("", word));
@@ -386,15 +362,17 @@ fn python_names(before: &str) -> (usize, Vec<Suggestion>) {
             return object.dir()?.extract();
         }
         let mut names: Vec<String> = globals.keys().extract()?;
-        let keywords = py.import("keyword")?.getattr("kwlist")?;
-        for more in [builtins.dir()?, keywords.cast_into()?] {
-            names.extend(more.extract::<Vec<String>>()?);
+        if !own {
+            let keywords = py.import("keyword")?.getattr("kwlist")?;
+            for more in [builtins.dir()?, keywords.cast_into()?] {
+                names.extend(more.extract::<Vec<String>>()?);
+            }
         }
         Ok(names)
     });
     let mut names = names.unwrap_or_default();
-    names.retain(|n| n.starts_with(name) && (!name.is_empty() || !n.starts_with('_')));
-    (before.len() - name.len(), suggestions(names))
+    names.retain(|n| !name.is_empty() || !n.starts_with('_'));
+    (before.len() - name.len(), suggestions(names, name))
 }
 
 #[cfg(test)]

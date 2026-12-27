@@ -7,16 +7,17 @@ use reedline::{
     Color, ColumnarMenu, Completer, EditCommand, Editor, Emacs, ExternalPrinter, FileBackedHistory,
     KeyCode, KeyModifiers, LineBuffer, Menu, MenuBuilder, MenuEvent, MenuSettings, Painter, Prompt,
     PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent,
-    ReedlineMenu, SearchDirection, SearchQuery, Signal, Suggestion, UndoBehavior,
-    default_emacs_keybindings,
+    ReedlineMenu, SearchDirection, SearchQuery, Signal, SimpleMatchHighlighter, Suggestion,
+    UndoBehavior, default_emacs_keybindings,
 };
 use std::borrow::Cow;
 use std::ffi::CStr;
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// What prsh types at the start of each new line, for a command to follow. It is text like any
@@ -26,11 +27,9 @@ const START: &str = "$ ";
 /// `rc`: sets `sys.argv` and runs `~/.prshrc` first. Without it (`-i`), a script just did.
 pub fn run(rc: bool) -> i32 {
     run::init_job_control();
-    // Without a HOME, no `.prshrc` and a history in memory only: a relative path would be the
-    // current folder's, which may come with what is being worked on.
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|h| h.is_absolute());
+    // With a relative HOME, no `.prshrc` and a history in memory only: they would be the current
+    // folder's, which may come with what is being worked on.
+    let home = std::env::home_dir().filter(|h| h.is_absolute());
     Python::attach(|py| {
         let _ = run::flush_python(py); // what a script (`-i`) printed without a newline
         if !rc {
@@ -49,7 +48,8 @@ pub fn run(rc: bool) -> i32 {
         }
     });
 
-    let mut rl = editor(home);
+    // Dropped, it would make a history file again that a command has deleted.
+    let mut rl = ManuallyDrop::new(editor(history_file(&home)));
     let user = std::env::var("USER").unwrap_or_default();
     let mut host = [0u8; 256];
     unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) };
@@ -59,14 +59,15 @@ pub fn run(rc: bool) -> i32 {
     let mut warned = false; // by the last Ctrl-D, of the jobs left
     loop {
         run::reap_jobs(true);
-        let dir = short_dir();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let dir = short_dir(&cwd);
         let (ps1, ps2) = Python::attach(|py| (python_prompt(py, "ps1"), python_prompt(py, "ps2")));
         let prompt = ShellPrompt {
             ps1: ps1.unwrap_or_else(|| format!("\x1b[92m[{user}@{host}:{dir}]\x1b[0m ")),
             ps2: ps2.unwrap_or_default(),
         };
-        terminal_marks(&host, &dir);
-        rl.run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(START.into())]);
+        terminal_marks(&host, &cwd, &dir);
+        rl.run_edit_commands(&[EditCommand::InsertString(START.into())]);
         let query = SearchQuery::everything(SearchDirection::Backward, None);
         let history = rl.history().search(query).unwrap_or_default();
         let mut lines = vec![String::new()];
@@ -78,6 +79,7 @@ pub fn run(rc: bool) -> i32 {
                     continue;
                 }
                 warned = false;
+                history_file(&home);
                 let _ = rl.sync_history();
                 osc("133;C");
                 let outcome = Python::attach(|py| {
@@ -108,15 +110,21 @@ pub fn run(rc: bool) -> i32 {
     }
 }
 
+/// The history's file, which this creates if it isn't there (any more), readable only by the user,
+/// like bash's: commands can hold secrets.
+fn history_file(home: &Option<PathBuf>) -> Option<PathBuf> {
+    let file = home.as_ref()?.join(".prsh_history");
+    let _ = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(&file);
+    Some(file)
+}
+
 /// The line editor: history, keys and completion.
-fn editor(home: Option<PathBuf>) -> Reedline {
-    let history = home.map(|h| h.join(".prsh_history")).and_then(|file| {
-        // Created readable only by the user, like bash's: commands can hold secrets.
-        let _ = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&file);
+fn editor(history: Option<PathBuf>) -> Reedline {
+    let history = history.and_then(|file| {
         FileBackedHistory::with_file(10_000, file.clone())
             .or_else(|e| {
                 let e = why(&e);
@@ -136,7 +144,8 @@ fn editor(home: Option<PathBuf>) -> Reedline {
         .with_name("completions")
         .with_text_style(Default::default()) // plain, or the file's color
         .with_match_text_style(Default::default())
-        .with_marker(""); // in place of the prompt indicator (none), so the line stays put
+        .with_marker("") // in place of the prompt indicator (none), so the line stays put
+        .with_word_chars("_-."); // any other one ends the word, and the list with it
     let mut menus = vec![Key(completions, None)];
     let mut call = |function: fn(&mut LineBuffer)| {
         let name = menus.len().to_string();
@@ -156,10 +165,13 @@ fn editor(home: Option<PathBuf>) -> Reedline {
     let start = Multiple(vec![Esc, call(to_start)]);
     let word = Multiple(vec![Esc, call(last_word)]);
     let end = Multiple(vec![Esc, call(leave), CtrlD]);
-    let undo = Multiple(vec![Edit(vec![EditCommand::Undo]), call(undone)]);
+    // One step back, but not before the prompt's `$ `: from there, the second one does nothing.
+    let back = vec![EditCommand::Undo, EditCommand::Undo, EditCommand::Redo];
+    let undo = Multiple(vec![Edit(back), call(undone)]);
     let tab = Multiple(vec![Esc, Menu("completions".into())]); // afresh each time
     let cut = Edit(vec![EditCommand::CutBigWordLeft]); // up to a space
     let line = Edit(vec![EditCommand::CutFromLineStart]); // not the lines of a block above it
+    let part = Edit(vec![EditCommand::CutWordLeft]); // kept for Ctrl-Y
     let found = call(found);
     let mut keys = default_emacs_keybindings();
     for (modifier, key, event) in [
@@ -179,6 +191,7 @@ fn editor(home: Option<PathBuf>) -> Reedline {
         (KeyModifiers::NONE, KeyCode::Tab, tab),
         (KeyModifiers::CONTROL, KeyCode::Char('w'), cut),
         (KeyModifiers::CONTROL, KeyCode::Char('u'), line),
+        (KeyModifiers::ALT, KeyCode::Backspace, part),
     ] {
         keys.add_binding(modifier, key, event);
     }
@@ -205,6 +218,9 @@ fn editor(home: Option<PathBuf>) -> Reedline {
         // Else each prompt asks the terminal where the cursor is, and once an answer comes late,
         // they all take the one before theirs: they are drawn over the output above.
         .with_frame_painter(true)
+        // Colors for any background. By default the text is white, and so is what is selected.
+        .with_highlighter(Box::new(SimpleMatchHighlighter::default()))
+        .with_visual_selection_style(Color::Default.reverse())
         .with_history(Box::new(history.unwrap_or_default())) // in memory only
         .with_external_printer(errors)
         .with_poll_interval(std::time::Duration::from_secs(3600))
@@ -344,8 +360,9 @@ fn last_word(input: &mut LineBuffer) {
 /// Ctrl-A goes to the start of the cursor's line: after its `$ `, and from there before it.
 fn to_start(input: &mut LineBuffer) {
     let line = input.line_start_index();
-    let command = input.get_buffer()[line..].starts_with(START);
-    let text = line + if command { START.len() } else { 0 };
+    let text = &input.get_buffer()[line..];
+    let command = text.trim_start_matches([' ', '\t']).strip_prefix(START);
+    let text = line + command.map_or(0, |command| text.len() - command.len());
     let again = input.insertion_point() == text;
     input.set_insertion_point(if again { line } else { text });
 }
@@ -376,7 +393,14 @@ fn enter(input: &mut LineBuffer) {
         let text = if end.ends_with('\\') { text } else { end };
         return input.set_buffer(if text == "$" { "" } else { text }.into()); // a bare `$ `
     }
-    let line = &typed[input.line_start_index()..input.find_current_line_end()];
+    let (start, end) = (input.line_start_index(), input.find_current_line_end());
+    let line = &typed[start..end];
+    let before = syntax::translate(&typed[..start]);
+    if end < typed.len() && line.trim().is_empty() && code.is_ok() && before.is_ok() {
+        // An empty line runs the block above its other lines too, where it isn't kept.
+        input.set_buffer(typed[..start].to_string() + &typed[end + 1..] + "\n");
+        return enter(input);
+    }
     let mut indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
     if code.is_ok() && line.trim_end().ends_with(':') {
         indent.push_str("    ");
@@ -391,8 +415,8 @@ fn enter(input: &mut LineBuffer) {
 fn python_prompt(py: Python, name: &str) -> Option<String> {
     let value = py.import("sys").ok()?.getattr(name).ok()?;
     // Without the marks that readline needs around its colors.
-    let text = value.str().and_then(|s| s.extract::<String>());
-    let text = text.map(|text| text.replace(['\x01', '\x02'], ""));
+    let text = value.str().and_then(|s| s.extract::<std::ffi::OsString>());
+    let text = text.map(|text| text.to_string_lossy().replace(['\x01', '\x02'], ""));
     let _ = run::flush_python(py);
     text.map_err(|e| {
         if let Outcome::Interrupted = report(py, e) {
@@ -438,9 +462,8 @@ impl Prompt for ShellPrompt {
 
 /// The current directory as shown in the prompt and the title: `~` or its last component, with
 /// control characters, which the terminal would act on, shown as `?`.
-fn short_dir() -> String {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    if std::env::var_os("HOME").is_some_and(|h| cwd == h) {
+fn short_dir(cwd: &Path) -> String {
+    if std::env::home_dir().is_some_and(|h| h.canonicalize().is_ok_and(|h| cwd == h)) {
         return "~".into();
     }
     let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy();
@@ -448,16 +471,13 @@ fn short_dir() -> String {
 }
 
 fn osc(seq: &str) {
-    if unsafe { libc::isatty(1) } == 1 {
-        print!("\x1b]{seq}\x1b\\");
-        let _ = std::io::stdout().flush();
-    }
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]{seq}\x1b\\").and_then(|()| out.flush());
 }
 
 /// Tells the terminal where the prompt starts (OSC 133, as where a command's output starts and
 /// ends), the current directory (OSC 7, so new windows open there) and the window title.
-fn terminal_marks(host: &str, dir: &str) {
-    let cwd = std::env::current_dir().unwrap_or_default();
+fn terminal_marks(host: &str, cwd: &Path, dir: &str) {
     let mut path = String::new();
     for &c in cwd.as_os_str().as_bytes() {
         if c.is_ascii_alphanumeric() || b"/._~-".contains(&c) {
@@ -475,11 +495,8 @@ fn terminal_marks(host: &str, dir: &str) {
 /// `:`, or an indented line of a block (an empty line ends the block).
 fn unfinished(input: &str, code: &str) -> bool {
     let last = input.rsplit('\n').next().unwrap_or("");
-    if last.trim().is_empty() {
-        return false;
-    }
     let mut code = code.to_string();
-    let block = last.starts_with([' ', '\t']) && input.contains('\n');
+    let block = last.starts_with([' ', '\t']) && !last.trim().is_empty() && input.contains('\n');
     if !block && !last.ends_with('\\') {
         code.push('\n'); // a block that ends there is whole
     }

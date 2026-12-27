@@ -74,7 +74,7 @@ and line editing are written in Rust, and Python only runs your own code.
 cargo install prsh --locked
 ```
 
-It needs Rust 1.95 or newer, and Python 3.11 or newer with its development files (`python3-dev`
+It needs Rust 1.95 or newer, and Python 3.12 or newer with its development files (`python3-dev`
 on Debian and Ubuntu, `python3-devel` on Fedora). prsh runs on that Python, so install the Python
 packages you want to use in prsh for it, from your distribution (`python3-requests` on Debian and
 Ubuntu) or with pip.
@@ -174,7 +174,7 @@ them too. Scripts to learn from or start with are in the [`examples`](examples) 
 - **`-h`, `--help`:** show the usage.
 - **`-V`, `--version`:** show the version.
 
-Options come before the rest, apart or together: `prsh -xi script.prsh`.
+Options come before the rest, apart or together: `prsh -xi script.prsh`, `prsh -xc 'code'`.
 
 ### Exit status
 
@@ -264,7 +264,7 @@ if not $?(git -C @repo diff --quiet):         # True or False, in place of an er
 push = $!(git -C @repo push)                  # everything about it, in place of an error
 if not push:
     print(f"push failed with status {push.code}: {push.err}", file=sys.stderr)
-print("done by", $whoami)                     # a command without arguments
+print(f"done by {$whoami}")                   # a command without arguments, in an f-string
 ```
 
 ### Rules
@@ -294,9 +294,9 @@ print("done by", $whoami)                     # a command without arguments
    `$ rm @(f for f in files if f != "a")`. `None` is an error. `bytes` are passed as they are.
    Other values are converted with `str()`. `${NAME} = value` converts it the same way.
 4. **Python decides when.** Each `$...` is rewritten into a function call, and Python runs it when
-   it reaches it, with the current values of `@...`: `for i in range(3): $ echo @i`. This doesn't
-   apply inside an f-string's `{}`, which stays Python's: `f"{${0}}"` and `f"{$(date)}"` are
-   syntax errors. Put the value in a variable first, or use `sys.argv[0]`.
+   it reaches it, with the current values of `@...`: `for i in range(3): $ echo @i`. It can be
+   anywhere in Python code, also in an f-string's `{}`, where a command with arguments needs its
+   brackets: `f"{$(date +%F)}.tgz"`.
 
 ### Inside a command
 
@@ -312,12 +312,14 @@ print("done by", $whoami)                     # a command without arguments
   or bracket follows: `git diff @`.
 - **Special characters:** `~` (the home directory) and `#` (a comment) are special only at the
   start of a word, so `nix build .#pkg` stays literal.
-- **Quotes:** `'...'` is fully literal: `curl -d '@data.json'`. `"..."` is too, except for the values
-  above and a `\` before `"`, `\`, `$` or `@`. Outside quotes, `\` escapes any character.
+- **Quotes:** `'...'` is fully literal: `curl -d '@data.json'`. `"..."` is too, except for the
+  values above and a `\` before `"`, `\`, `$`, `@` or `` ` ``. Outside quotes, `\` escapes any
+  character.
 - **Globs:** `*`, `?`, `[abc]` and `**` (any number of folders, but not hidden ones or links to
   folders). `dir/**` gives `dir/` itself and the files too. `*` doesn't match dotfiles, `.*` does.
   Names are sorted with capitals first (`B a c`), where bash follows your language. A pattern that
-  matches nothing is an error. A `[` that nothing closes is plain text: `$?([ -f x ])`.
+  matches nothing is an error. When there may be no such file, use Python's own:
+  `$ rm -f @(glob.glob("*.o"))`. A `[` that nothing closes is plain text: `$?([ -f x ])`.
 - **Pipes and redirections:** `|`, `>`, `>>`, `<`, `2>`, `2>>`, `2>&1`, and `<<< @text` (a Python
   string as stdin). `1>` is `>`. `2>&1` sends stderr wherever stdout goes, whatever the order.
 - **Not supported, on purpose:** `;`, `&&` and `||` (write one command per line, as a failure
@@ -340,9 +342,10 @@ print("done by", $whoami)                     # a command without arguments
   when the script is over, when you leave the shell or close its window, and when a signal or a
   crash ends prsh. Each gets SIGTERM, then SIGKILL if it still runs 10 seconds later. So a script
   must wait for its jobs (`job.wait()`), or they are cut off, and prsh says how many were. To keep a
-  program running, start it with `setsid -f`: `$ setsid -f server`. `nohup` isn't enough. A program
-  that puts itself in the background stays too (`tmux`, `wl-copy`). `kill -9` leaves prsh no time
-  for this: its jobs still get SIGTERM, but nothing else does. On a server, run the script as a
+  program running, start it with `setsid -f`: `$ setsid -f server`. `nohup` isn't enough, nor is
+  Python's `webbrowser.open(page)` on a script's last line: write `$ setsid -f xdg-open @page`. A
+  program that puts itself in the background stays too (`tmux`, `wl-copy`). `kill -9` leaves prsh no
+  time for this: its jobs still get SIGTERM, but nothing else does. On a server, run the script as a
   systemd service: systemd then ends the rest. In a container, use `docker run --init`, as for
   Python. Otherwise, processes that have ended and that nothing waits for stay as zombies.
 - **Lines as they come:** `$|` gives the output to Python line by line:
@@ -373,6 +376,9 @@ They run inside prsh, so they can't be used in a pipeline, be redirected, or wit
   another thread or a forked process runs. The stdin of the latter is empty.
 - **`exit`:** ends the shell, or the script, as Python's `exit()` does. `$ exit 3` ends it with
   status 3.
+- **Bash's others:** Python does their work. `export A=1` is `${A} = "1"`, `read x` is `x = input()`,
+  `wait` is `job.wait()`, `source lib.sh` is `from lib import *`, and `alias` is a function in
+  `~/.prshrc`.
 
 At the prompt, Ctrl-D on a line with nothing typed leaves too. If there are jobs left, the first
 Ctrl-D only says so, and a second one ends them and leaves. Ctrl-C stops the running command or
@@ -407,13 +413,13 @@ With nothing after it, or only a comment, it runs nothing.
 
 ### Editing
 
-- **Enter:** runs what you typed, wherever the cursor is, as soon as it's complete, even a
-  one-line block like `for f in $*ls: print(f)`. It adds a line instead, after the cursor's and
-  indented automatically, when the input isn't finished: an open bracket or quote, a line ending
-  with `:` or `\`, a command ending with `|`, or an indented line inside a block. An empty line runs
-  the block, typed or recalled from history. Pasted text is inserted as it is, and runs on Enter. As
-  in Python's prompt, each line that is an expression shows its value, in a paste too: `2 + 2` shows
-  `4`, and `$&(cmd)` its job, `[1] 4242`.
+- **Enter:** runs what you typed, wherever the cursor is, as soon as it's complete, even a one-line
+  block like `for f in $*ls: print(f)`. It adds a line instead, after the cursor's and indented
+  automatically, when the input isn't finished: an open bracket or quote, a line ending with `:` or
+  `\`, a command ending with `|`, or an indented line inside a block. There, Ctrl-U takes the
+  indentation away, for an `else:`. An empty line runs the block, typed or recalled from history.
+  Pasted text is inserted as it is, and runs on Enter. As in Python's prompt, each line that is an
+  expression shows its value, in a paste too: `2 + 2` shows `4`, and `$&(cmd)` its job, `[1] 4242`.
 - **Up, Down:** go through every line of the history, whatever you typed and wherever the cursor is,
   as in bash. In a block, they go through its lines first. A line you change on the way stays changed
   until you press Enter, and what you were typing comes back after the newest line. Ctrl-P and Ctrl-N
@@ -437,8 +443,9 @@ its options after `prsh`. As in bash, a word of a command (`@name` included) get
 once completed, unless it ends with `/` (a folder), `=` or `:` (`host:` for scp). Python names
 elsewhere get nothing, nor does a command written `$name`, which Python may follow.
 With several choices, Tab completes what they share and lists them, sorted, with files colored as
-`ls` does (from `LS_COLORS`). The arrow keys move through the list, and Enter takes one. Esc
-closes it, and Ctrl-G closes it and gives back the line as it was before Tab.
+`ls` does (from `LS_COLORS`). The arrow keys move through the list, and Enter takes one. Typing more
+of the word shortens the list. A space, or any sign but `_`, `-` and `.`, closes it, as Esc does.
+Ctrl-G closes it and gives back the line as it was before Tab.
 
 ### Completion files
 
@@ -468,8 +475,8 @@ def complete(words):
   would, so a command that runs another takes its completion: `sudo.prsh` is
   `def complete(words): return prsh_complete(words[1:])`.
 - **Errors:** an error in the file shows its traceback once, above the line, and Tab completes
-  files instead. Commands run there get no terminal: no input, their error messages dropped (a
-  failure still raises `ShellError`), and they aren't shown by `-x`.
+  files instead. Commands run there get no terminal: they read nothing, what they print isn't shown
+  (a failure still raises `ShellError`), and `-x` leaves them out.
 
 `--no-completions` loads none. The [`examples/completions`](examples/completions) folder has
 files for about 830 programs, from ls, find and scp to apt, pip, tmux and terraform. Many share
@@ -480,8 +487,8 @@ programs from their `--help`, and `docker.prsh` asks any program written with Go
 ### Configuration
 
 - **`~/.prshrc`:** run by interactive shells only, in the prompt's namespace. Put your imports and
-  helper functions there. Without `HOME` (or with a relative one), there is none, and the history
-  is kept in memory only.
+  helper functions there. `~` is `HOME`, or without it the home folder that the system has for you.
+  With a relative `HOME`, there is no `~/.prshrc`, and the history is kept in memory only.
 - **History:** the last 10,000 entries, saved to `~/.prsh_history` after each command, one per line
   (newlines inside a block are written `<\n>`). The file is created readable only by you. When it
   can't be read or written, or `~/.prshrc` can't be read, the shell says so and starts anyway.
@@ -550,9 +557,8 @@ prsh runs a script in three steps.
    redirections, connects pipes, starts the programs, waits for them, and turns a failure into
    `ShellError`.
 
-That's why any Python program runs unchanged, and why tracebacks show your own line numbers. It's
-also why `$` can't be used inside an f-string's `{}`: Python reads those, and prsh doesn't rewrite
-them. And prsh is as fast as Python, because no extra interpreter sits in between.
+That's why any Python program runs unchanged, and why tracebacks show your own line numbers. And
+prsh is as fast as Python, because no extra interpreter sits in between.
 
 ## Performance
 
@@ -561,15 +567,15 @@ at Python's speed: several times faster than bash and zsh.
 
 | Shell | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| **prsh 0.13** | **9.7 ms** | **300 ms** | **19 ms** | **24 ms** | **13 MiB** |
-| dash 0.5.13 | 0.4 ms | 287 ms | 80 ms | 85 ms | 2.7 MiB |
-| bash 5.3 | 1.2 ms | 360 ms | 137 ms | 466 ms | 4.1 MiB |
-| zsh 5.9 | 1.5 ms | 389 ms | 55 ms | 358 ms | 4.3 MiB |
-| fish 4.9 | 0.9 ms | 295 ms | 1,264 ms | 2,500 ms | 8.2 MiB |
-| nushell 0.117 | 6.4 ms | 424 ms | 74 ms | 48 ms | 33 MiB |
-| xonsh 0.25 | 112 ms | 6,729 ms | 120 ms | 149 ms | 46 MiB |
-| PowerShell 7.7 | 60 ms | 493 ms | 199 ms | 846 ms | 88 MiB |
-| Python 3.14 (reference) | 8.9 ms | 312 ms | 18 ms | 28 ms | 12 MiB |
+| **prsh 0.14** | **9.7 ms** | **298 ms** | **18 ms** | **24 ms** | **13 MiB** |
+| dash 0.5.13 | 0.3 ms | 284 ms | 80 ms | 85 ms | 2.6 MiB |
+| bash 5.3 | 1.2 ms | 357 ms | 137 ms | 465 ms | 4.0 MiB |
+| zsh 5.9 | 1.5 ms | 388 ms | 54 ms | 356 ms | 4.3 MiB |
+| fish 4.9 | 0.9 ms | 295 ms | 1,256 ms | 2,499 ms | 8.2 MiB |
+| nushell 0.117 | 6.3 ms | 420 ms | 75 ms | 49 ms | 32 MiB |
+| xonsh 0.25 | 111 ms | 6,738 ms | 120 ms | 151 ms | 46 MiB |
+| PowerShell 7.7 | 61 ms | 493 ms | 200 ms | 862 ms | 87 MiB |
+| Python 3.14 (reference) | 9.4 ms | 309 ms | 18 ms | 29 ms | 12 MiB |
 
 - **Startup:** running an empty command, from launch to exit.
 - **1,000 commands:** running the `true` program 1,000 times.
@@ -592,7 +598,7 @@ Startup is where prsh loses: about 8.5 ms more than bash, which is Python starti
 notice it at a prompt, but a prsh script that another program runs thousands of times will.
 
 Nearly all of the time is Python's and the kernel's, so every release measures about the same. Since
-0.11, a script takes about 0.7 ms more, all of it at its end: it ends as Python does, which saves
+0.11, a script takes about 0.9 ms more, all of it at its end: it ends as Python does, which saves
 the files left open and waits for the threads.
 
 <details>
@@ -603,22 +609,23 @@ above.
 
 | Version | Startup | 1,000 commands | Loop | Output | Memory |
 |---|--:|--:|--:|--:|--:|
-| 0.13.0 | 9.5 ms | 299 ms | 18.6 ms | 24.4 ms | 13.3 MiB |
-| 0.12.0 | 9.8 ms | 301 ms | 18.5 ms | 24.6 ms | 13.3 MiB |
-| 0.11.0 | 9.8 ms | 300 ms | 18.6 ms | 23.8 ms | 13.3 MiB |
-| 0.10.0 | 8.9 ms | 300 ms | 18.2 ms | 23.0 ms | 13.5 MiB |
-| 0.9.0 | 9.2 ms | 300 ms | 18.1 ms | 22.9 ms | 13.5 MiB |
-| 0.8.0 | 9.0 ms | 301 ms | 18.3 ms | 22.8 ms | 13.3 MiB |
-| 0.7.1 | 9.0 ms | 300 ms | 18.3 ms | 23.1 ms | 13.4 MiB |
-| 0.7.0 | 9.0 ms | 299 ms | 18.3 ms | 22.8 ms | 13.3 MiB |
-| 0.6.0 | 9.0 ms | 300 ms | 17.9 ms | 23.5 ms | 13.4 MiB |
-| 0.5.0 | 9.3 ms | 299 ms | 17.9 ms | 23.3 ms | 13.3 MiB |
-| 0.4.1 | 9.0 ms | 299 ms | 18.2 ms | 23.1 ms | 13.3 MiB |
-| 0.4.0 | 8.9 ms | 298 ms | 18.3 ms | 22.7 ms | 13.4 MiB |
-| 0.3.0 | 9.1 ms | 298 ms | 17.8 ms | 22.8 ms | 13.1 MiB |
-| 0.2.1 | 9.2 ms | 298 ms | 18.4 ms | 23.1 ms | 13.3 MiB |
-| 0.2.0 | 9.0 ms | 298 ms | 18.1 ms | 23.1 ms | 13.3 MiB |
-| 0.1.0 | 9.2 ms | 299 ms | 18.2 ms | 23.0 ms | 13.3 MiB |
+| 0.14.0 | 10.0 ms | 301 ms | 19.0 ms | 23.7 ms | 13.4 MiB |
+| 0.13.0 | 9.9 ms | 299 ms | 18.8 ms | 23.4 ms | 13.3 MiB |
+| 0.12.0 | 9.7 ms | 299 ms | 18.3 ms | 23.5 ms | 13.2 MiB |
+| 0.11.0 | 10.0 ms | 299 ms | 18.9 ms | 23.3 ms | 13.3 MiB |
+| 0.10.0 | 8.9 ms | 298 ms | 18.2 ms | 22.7 ms | 13.4 MiB |
+| 0.9.0 | 9.1 ms | 297 ms | 18.3 ms | 23.1 ms | 13.4 MiB |
+| 0.8.0 | 9.1 ms | 295 ms | 18.0 ms | 23.0 ms | 13.5 MiB |
+| 0.7.1 | 9.1 ms | 296 ms | 18.0 ms | 22.8 ms | 13.5 MiB |
+| 0.7.0 | 9.0 ms | 296 ms | 18.0 ms | 22.4 ms | 13.5 MiB |
+| 0.6.0 | 9.0 ms | 298 ms | 18.0 ms | 22.8 ms | 13.3 MiB |
+| 0.5.0 | 8.9 ms | 297 ms | 18.0 ms | 22.5 ms | 13.4 MiB |
+| 0.4.1 | 8.9 ms | 296 ms | 18.1 ms | 22.5 ms | 13.3 MiB |
+| 0.4.0 | 9.1 ms | 296 ms | 18.5 ms | 23.1 ms | 13.5 MiB |
+| 0.3.0 | 9.2 ms | 299 ms | 18.3 ms | 22.5 ms | 13.3 MiB |
+| 0.2.1 | 9.0 ms | 300 ms | 18.6 ms | 22.3 ms | 13.3 MiB |
+| 0.2.0 | 9.0 ms | 298 ms | 18.1 ms | 22.3 ms | 13.4 MiB |
+| 0.1.0 | 9.2 ms | 299 ms | 18.1 ms | 22.9 ms | 13.3 MiB |
 
 </details>
 
@@ -705,7 +712,7 @@ print (^seq 200000 | lines | into int | math sum)
 
 ## Project status
 
-Version 0.13. See the [changelog](CHANGELOG.md) for what changed.
+Version 0.14. See the [changelog](CHANGELOG.md) for what changed.
 
 - [x] The language: `$` commands and the signs that say what Python gets, `@` values, `${NAME}`,
   pipes, redirections, globs, failures as exceptions or as values.

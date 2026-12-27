@@ -15,9 +15,17 @@ def complete(words):
     typed = words[-1]
     if len(words) == 2:
         return git("--list-cmds=list-mainporcelain,others,nohelpers,alias,list-complete,config")
-    command = words[1]
-    if typed.startswith("-"):
-        return " ".join(git(command, "--git-completion-helper")).split()
+    # An alias is the command that it starts with (`co = checkout`).
+    command = (git("config", f"alias.{words[1]}") or [words[1]])[0].split()[0]
+    option = typed.startswith("-")
+    if option or len(words) == 3:
+        # Its options, or what it can do (`git stash pop`). Only git's own commands know how to say
+        # it: a script, or an alias with a `!`, would run.
+        known = command in " ".join(git("--list-cmds=parseopt")).split()
+        own = " ".join(git(command, "--git-completion-helper")).split() if known else []
+        own = [word for word in own if word.startswith("-") == option]
+        if own or option:
+            return own
     if command in ("checkout", "switch", "merge", "rebase", "branch", "cherry-pick", "reset",
                    "log", "diff", "show", "tag", "worktree"):
         return refs("refs/heads", "refs/tags", "refs/remotes")

@@ -17,9 +17,9 @@ use pyo3::prelude::*;
 use std::ffi::{CString, OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const USAGE: &str = "usage: prsh [-x] [-i] [--no-completions] [FILE | -c CODE | -] [ARG...]
+const USAGE: &str = "usage: prsh [-x] [-i] [--norc] [FILE | -c CODE | -] [ARG...]
        prsh --check FILE...
        prsh --translate FILE...
 
@@ -31,11 +31,14 @@ stdin if there is no terminal. ${0} is FILE (or -c, -) and ${1}... are the ARGs.
   -                    run the script read from stdin
   -x                   print each command to stderr before running it
   -i                   after the script, start the interactive shell
-  --no-completions     don't load the programs' completion files for Tab
+  --norc               leave out ~/.prshrc, the history and completion files
   --check FILE...      check the scripts for syntax errors without running them
   --translate FILE...  print the Python code the scripts are translated to
   -h, --help           show this help
   -V, --version        show the version";
+
+/// `--norc`: prsh itself uses none of the user's files.
+static NORC: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     let mut args: Vec<OsString> = std::env::args_os().collect();
@@ -43,7 +46,7 @@ fn main() {
     let mut interactive = false;
     while let Some(option) = args.get(1).and_then(|a| a.to_str()) {
         match option.as_bytes() {
-            b"--no-completions" => complete::FILES.store(false, Ordering::Relaxed),
+            b"--norc" => NORC.store(true, Ordering::Relaxed),
             [b'-', b'x', ..] => run::TRACE.store(true, Ordering::Relaxed),
             [b'-', b'i', ..] => interactive = true,
             _ => break,
@@ -139,9 +142,6 @@ pub fn why(e: &impl std::fmt::Display) -> String {
 /// until then, and programs don't inherit SIGXFSZ ignored. SIGCHLD gets its default back: whatever
 /// started prsh may have left it ignored, the kernel would then drop exit statuses, and a failing
 /// command would look like a success. So do those that Rust handles, as in any Python program.
-///
-/// Code is compiled without column positions: a translated line is longer than the line the
-/// user wrote, so tracebacks would mark the wrong part of it with `^^^`.
 fn init_python() {
     unsafe {
         for s in [libc::SIGCHLD, libc::SIGSEGV, libc::SIGBUS] {
@@ -150,8 +150,10 @@ fn init_python() {
         let mut config = std::mem::MaybeUninit::uninit();
         ffi::PyConfig_InitPythonConfig(config.as_mut_ptr());
         let mut config = config.assume_init();
-        config.code_debug_ranges = 0;
+        let _ = config.perf_profiling; // prsh needs Python 3.12 or newer, which has it
         config.install_signal_handlers = 0;
+        // As `python3 -I`: Python loads nothing from `~/.local` and `PYTHONPATH` either.
+        config.isolated = i32::from(NORC.load(Ordering::Relaxed));
         let status = ffi::Py_InitializeFromConfig(&config);
         ffi::PyConfig_Clear(&mut config);
         if ffi::PyStatus_Exception(status) != 0 {
@@ -179,13 +181,14 @@ fn init_python() {
 const IMPORT_PRSH: &std::ffi::CStr = cr#"
 import _frozen_importlib_external as m, sys  # importlib's own, already loaded
 
-class PrshLoader(m.SourceFileLoader):
+# Not importlib's own `SourceFileLoader`: it caches, and pytest reads the files of one as Python.
+class PrshLoader(m.FileLoader, m.SourceLoader):
+    def __new__(cls, name, path):  # none for `copy.prsh`: modules of Python import its `copy`
+        return None if name in sys.stdlib_module_names else super().__new__(cls)
+
     def source_to_code(self, data, path, *_, **__):
         own = m._bootstrap._call_with_frames_removed  # tracebacks leave out what leads there
         return own(__prsh_compile__, data.decode(), path)  # UTF-8, like scripts
-
-    def path_stats(self, path):
-        raise OSError  # no modification time: no cache
 
 loaders = m._get_supported_file_loaders() + [(PrshLoader, [".prsh"])]
 sys.path_hooks.insert(0, m.FileFinder.path_hook(*loaders))
@@ -246,19 +249,22 @@ fn check(print: bool, files: &[OsString]) -> i32 {
 /// values are printed.
 pub fn exec(py: Python, src: &str, filename: &OsStr, single: bool) -> PyResult<()> {
     let (_, compiled) = compile(py, src, filename, single)?;
-    if filename == "<string>" {
-        // `-c`: gives its lines to tracebacks, as Python 3.13 does. They read a file's themselves.
+    if single || filename == "<string>" {
+        // The prompt, `-c`: tracebacks get their lines, as in Python. They read a file's themselves.
         let lines = (&compiled, src, filename);
         let _ = py
             .import("linecache")?
             .call_method1("_register_code", lines);
     }
     let globals = py.import("__main__")?.dict();
-    py.import("builtins")?
-        .call_method1("exec", (compiled, globals))?;
+    let ran = py
+        .import("builtins")?
+        .call_method1("exec", (compiled, globals));
     // A Ctrl-C that Python hasn't raised yet, such as one that stopped the wait of a stream that
     // was left early, at the end of the code, stops this code, not the next.
-    py.check_signals()
+    let ran = ran.and_then(|_| py.check_signals());
+    let _ = run::flush_python(py); // before its error, as Python does: `prsh s.prsh > log 2>&1`
+    ran
 }
 
 /// Translates prsh code to Python and compiles it, without running it.
@@ -275,6 +281,15 @@ pub fn compile<'py>(
         let text = src.lines().nth(line - 1).unwrap_or("").to_string();
         PySyntaxError::new_err((e.msg, (filename.to_os_string(), line, col, text)))
     })?;
+    let text = CString::new(&*code)
+        .map_err(|_| PySyntaxError::new_err("source code cannot contain null bytes"))?;
+    // Without column positions: a translated line is longer than the line the user wrote, so
+    // tracebacks would mark the wrong part of it with `^^^`.
+    unsafe extern "C" {
+        fn _Py_GetConfig() -> *mut ffi::PyConfig;
+    }
+    let columns = unsafe { &raw mut (*_Py_GetConfig()).code_debug_ranges };
+    let before = unsafe { columns.replace(0) };
     let compiled = if single {
         // The prompt shows each expression line's value, also in a paste of several lines:
         // "single" mode takes one statement, so they go in one `Interactive` block, as Python's
@@ -284,14 +299,15 @@ pub fn compile<'py>(
         tree.and_then(|tree| {
             let block = py.import("_ast")?.getattr("Interactive")?;
             let block = block.call1((tree.getattr("body")?,))?;
-            compile.call1((block, filename, "single"))
+            // Each input has its own name, for tracebacks to find its lines. They show `<stdin>`.
+            static INPUTS: AtomicUsize = AtomicUsize::new(0);
+            let name = format!("<stdin-{}>", INPUTS.fetch_add(1, Ordering::Relaxed));
+            compile.call1((block, name, "single"))
         })
     } else {
         // Not Python's `compile()`: it makes the classes of syntax trees first, which costs each
         // script 1 ms (with freeing them at its end). 0x800 is `PyCF_IGNORE_COOKIE`: scripts are
         // UTF-8, and Python would take `# Video encoding: h264` for the name of another one.
-        let text = CString::new(&*code)
-            .map_err(|_| PySyntaxError::new_err("source code cannot contain null bytes"))?;
         let name = filename.into_pyobject(py)?;
         let mut flags = ffi::PyCompilerFlags {
             cf_flags: 0x800,
@@ -303,6 +319,7 @@ pub fn compile<'py>(
             Bound::from_owned_ptr_or_err(py, code)
         }
     };
+    unsafe { *columns = before };
     let compiled = compiled.inspect_err(|e| show_original_line(py, e, src, &code))?;
     Ok((code, compiled))
 }
@@ -319,7 +336,6 @@ fn show_original_line(py: Python, e: &PyErr, src: &str, code: &str) {
     if code.lines().nth(line.saturating_sub(1)).unwrap_or("") != original {
         let _ = v.setattr("text", original);
         let _ = v.setattr("offset", py.None());
-        let _ = v.setattr("end_offset", py.None());
         // Python 3.14+ keeps the source here and prints the line (and typo hints) from it.
         let _ = v.setattr("_metadata", py.None());
         let msg = v.getattr("msg").and_then(|msg| msg.extract::<String>());
@@ -414,7 +430,6 @@ fn reader_gone() -> bool {
 /// stopped, so a caller such as a bash loop stops too.
 pub fn exit(end: Result<i32, i32>) -> ! {
     Python::attach(|py| {
-        let _ = run::flush_python(py);
         if reader_gone()
             && let Ok(sys) = py.import("sys")
         {

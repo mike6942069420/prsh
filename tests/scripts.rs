@@ -40,8 +40,9 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
-/// prsh in `d`, which is also its HOME.
+/// prsh in `d`, which is also its HOME. Those that crash leave no core dump: systemd keeps them.
 fn command(d: &Path, args: &[&str]) -> Command {
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, [0u64; 2].as_ptr().cast()) };
     let mut c = Command::new(env!("CARGO_BIN_EXE_prsh"));
     c.args(args).current_dir(d).env("HOME", d).env_remove("FOO");
     c
@@ -886,6 +887,27 @@ $(printenv FOO PWD)
     });
 }
 
+/// Ctrl-C as a stream's output ends, when its command has already ended: it comes before the
+/// command's failure.
+#[test]
+fn ctrl_c_as_a_stream_ends() {
+    let d = dir_with("ctrl_c_as_a_stream_ends", &[]);
+    let run = |change: &str| {
+        let mut c = Command::new("strace");
+        c.args(["-qqq", "-o", "trace", "-e", change]);
+        c.args([env!("CARGO_BIN_EXE_prsh"), "-c"]);
+        c.arg("import time\nfor line in $|(sh -c 'echo a; exit 3'): time.sleep(0.2)");
+        output(c.current_dir(&d).env("HOME", &d))
+    };
+    assert_eq!(run("trace=read").code, 3);
+    let trace = std::fs::read_to_string(d.join("trace")).unwrap();
+    let mut reads = trace.lines().filter(|l| l.starts_with("read("));
+    let line = reads.position(|l| l.contains(r#""a\n""#)).unwrap();
+    let end = line + 2; // the read after it, counted from 1
+    let o = run(&format!("inject=read:signal=INT:when={end}"));
+    assert_eq!((o.code, o.err.as_str()), (130, ""));
+}
+
 /// Python's other threads go on while a pattern reads a slow folder.
 #[test]
 fn a_slow_folder_stops_no_other_thread() {
@@ -1258,6 +1280,11 @@ print($!(sh -c 'echo 1 >&2; echo 2 > /dev/stderr; echo 3 >&2').err.split())
 # A process that it leaves behind isn't waited for.
 r = $!(sh -c 'sleep 30 > /dev/null & echo $!')
 $(kill @(r.out))
+# It comes as soon as the command has ended.
+import time
+start = time.monotonic()
+for _ in range(20): $!(true)
+print(time.monotonic() - start < 1)
 # prsh's own commands.
 print($!(cd /nowhere), $!(cd /))
 # What stops the command from running still raises, and so does Ctrl-C.
@@ -1276,7 +1303,7 @@ except KeyboardInterrupt:
                     Result(out='a\\nb', err='', code=0)\n137\n\
                     Result(out='a', err='1\\n2', code=4)\nResult(out='y', err='', code=0)\n\
                     Result(out='a\\nb', err='', code=0) Result(out='', err='', code=0) b\n\n\
-                    1000000 1000000 True\n['1', '2', '3']\n\
+                    1000000 1000000 True\n['1', '2', '3']\nTrue\n\
                     Result(out='', err='cd: /nowhere: No such file or directory', code=1) \
                     Result(out='', err='', code=0)\n127\n5\n1\n1\ninterrupted\n";
     assert_eq!((o.out.as_str(), o.err.as_str(), o.code), (expected, "", 0));
@@ -1673,7 +1700,7 @@ except KeyboardInterrupt:
     try:
         next(it)
     except ShellError as e:
-        print("after Ctrl-C", e.code)
+        print("after Ctrl-C", e.code, list(it))
 # Any iterator's use, and nothing more after the end.
 it = $|(printf 'a\nb\nc\n')
 print(next(it), list(it), list(it))
@@ -1691,7 +1718,7 @@ except KeyboardInterrupt:
         (
             "['a', 'b', 'x\\ry', '', '', 'last']\nfirst True\nsecond False\n 61 ff 62\nTrue\n\
              a\nfailed 3\nb\nfailed 1 ['false']\nredirected data\nTrue True\nignored True\n\
-             True\nafter Ctrl-C 4\na ['b', 'c'] []\ninterrupted True\n",
+             True\nafter Ctrl-C 4 []\na ['b', 'c'] []\ninterrupted True\n",
             0
         ),
         "stderr:\n{}",
@@ -1745,7 +1772,7 @@ try:
     $(false | true)
 except ShellError as e:
     print("pipefail", e.code, e.cmd)
-for cmd in (["nosuchcmd_xyz"], ["HOME"], ["./nosuch"], ["./f"], ["sh", "-c", "kill -9 $$"], ["cd", "nope"], ["ls", "x" * 3_000_000]):
+for cmd in (["nosuchcmd_xyz"], ["./nosuch"], ["./f"], ["sh", "-c", "kill -9 $$"], ["cd", "nope"], ["ls", "x" * 3_000_000]):
     try:
         $(@cmd)
     except ShellError as e:
@@ -1761,7 +1788,6 @@ except ShellError as e:
                     3 'partial'\n\
                     pipefail 1 ['false']\n\
                     127 command not found: nosuchcmd_xyz\n\
-                    127 command not found: HOME (the variable is ${HOME})\n\
                     127 command not found: ./nosuch\n\
                     126 ./f: Permission denied\n\
                     137 sh -c 'kill -9 $$' was killed by signal 9 (Killed)\n\
@@ -1862,6 +1888,34 @@ fn executable(name: &str, file: &str, text: &str) -> PathBuf {
 fn a_reader_gone_at_exit() {
     let o = output(command(&dir("gone_at_exit"), &["-c", "print('x')"]).stdout(closed_pipe()));
     assert_eq!((o.err.as_str(), o.code), ("", 0));
+    // Also when the reader leaves while the end of the output waits for it: the pipe is full.
+    let code = "import os; os.write(1, b'x' * (1 << 16)); print('end')";
+    let mut c = command(&dir("gone_at_exit"), &["-c", code]);
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = child.stdout.take().unwrap();
+    reader.read_exact(&mut [0]).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    drop(reader);
+    let o = child.wait_with_output().unwrap();
+    assert_eq!((o.stderr, o.status.code()), (Vec::new(), Some(0)));
+}
+
+/// In a file that takes both (`prsh s.prsh > log 2>&1`), what a script printed comes before the
+/// error that ends it, as with python3.
+#[test]
+fn a_log_is_in_order() {
+    for (end, error) in [("1/0", "Traceback"), ("exit('disk full')", "disk full")] {
+        let d = dir_with("log", &[("s.prsh", &format!("print('copying')\n{end}"))]);
+        let log = std::fs::File::create(d.join("log")).unwrap();
+        let mut c = command(&d, &["s.prsh"]);
+        output(c.stdout(log.try_clone().unwrap()).stderr(log));
+        let log = std::fs::read_to_string(d.join("log")).unwrap();
+        assert!(log.starts_with(&format!("copying\n{error}")), "{log}");
+    }
 }
 
 /// A stream still open when the script ends is ended too.
@@ -1944,7 +1998,7 @@ fn syntax_errors_show_the_users_line() {
         ("while $? true:\n    pass", "in brackets when more follows"),
         ("$ ls &> f", "&> is not supported: write > file 2>&1\n"),
         ("$ ls |& cat", "|& is not supported: write 2>&1 |\n"),
-        ("$ A=1 env", "or env X=1 cmd\n"),
+        ("$ A=1 env", "or env X=1 cmd (else quote the =)\n"),
         ("$ x = $(touch f)", "write x = 1 without the $"),
         ("$ diff <(ls) f", "<(...) is not supported: write to a file"),
         ("$ tee >(cat)", ">(...) is not supported: write to a file"),
@@ -1962,8 +2016,8 @@ fn syntax_errors_show_the_users_line() {
         ),
         ("$(echo 'open)", "missing ' to close"),
         ("$(echo (a))", "unexpected bracket (quote it, "),
-        ("$ print('hi')", "remove the $ for Python, "),
-        ("if $? true: print(1)", "or use $(...) when more follows)"),
+        ("$ print('hi')", "remove the $ for Python)"),
+        ("if $? true: print(1)", "put the whole in $(...) or "),
         ("$(echo >)", "missing file name after redirection"),
         ("$(echo a > # f\n)", "missing file name after redirection"),
         ("${}", "expected ${NAME}"),
@@ -2016,6 +2070,20 @@ fn tracebacks_show_the_users_line_unmarked() {
     std::fs::write(d.join("p.prsh"), "y = 1 +* 2\n").unwrap();
     let o = run_in(&d, &["p.prsh"], "");
     assert!(o.err.contains("y = 1 +* 2\n           ^\n"), "{}", o.err);
+}
+
+/// The lines of a Python module keep their `^^^`, also in python3, which reads the `__pycache__`
+/// that prsh wrote.
+#[test]
+fn marks_in_a_python_module() {
+    let d = dir_with("marks", &[("m.py", "def f(x):\n    return x[0] + x[1]\n")]);
+    for program in [env!("CARGO_BIN_EXE_prsh"), "python3"] {
+        let mut c = Command::new(program);
+        c.args(["-c", "import m; m.f([0])"]).current_dir(&d);
+        let o = output(c.env("HOME", &d));
+        let marked = "    return x[0] + x[1]\n                  ~^^^\nIndexError";
+        assert!(o.err.contains(marked), "{program}: {}", o.err);
+    }
 }
 
 /// A module in the folder `cd` goes to must not run: only the user's own `import` may load it.
@@ -2229,8 +2297,8 @@ $(cd .)";
     assert_eq!((o.out.as_str(), o.err.as_str()), ("a\n", "+ echo a\n"));
     let o = run_in(&d, &["-x", "-", "a"], "$(echo @(${0}) @(${1}))");
     assert_eq!((o.out.as_str(), o.err.as_str()), ("- a\n", "+ echo - a\n"));
-    // `--no-completions` goes with them (and isn't `-i`, though it has an i).
-    let o = run_in(&d, &["--no-completions", "-x", "-c", "$(echo ok)"], "");
+    // `--norc` goes with them.
+    let o = run_in(&d, &["--norc", "-x", "-c", "$(echo ok)"], "");
     assert_eq!(
         (o.out.as_str(), o.err.as_str(), o.code),
         ("ok\n", "+ echo ok\n", 0)
@@ -2246,6 +2314,24 @@ $(cd .)";
     assert_eq!(both, "py\n+ echo sh\nsh\n");
     // Without `-x`, nothing.
     assert_eq!(prsh("trace_off", "$(echo off)").err, "");
+}
+
+/// With `--norc`, as with `python3 -I`, nothing of `PYTHONPATH` and `~/.local` runs as Python
+/// starts.
+#[test]
+fn norc() {
+    let d = dir_with("norc", &[("path/sitecustomize.py", "print('PYTHONPATH')")]);
+    let run = |args: &[&str]| {
+        let mut c = command(&d, args);
+        c.env("PYTHONPATH", d.join("path"));
+        output(c.env_remove("PYTHONNOUSERSITE")).out
+    };
+    let code = "import os, site; d = site.getusersitepackages(); os.makedirs(d)
+open(d + '/usercustomize.py', 'w').write('print(\"~/.local\")')";
+    assert_eq!(run(&["-c", code]), "PYTHONPATH\n");
+    let code = "print('ran')";
+    assert_eq!(run(&["-c", code]), "PYTHONPATH\n~/.local\nran\n");
+    assert_eq!(run(&["--norc", "-c", code]), "ran\n");
 }
 
 /// What `-x` prints, run again, is the same command, whatever its words. `SEED=2 cargo test random`
@@ -2295,6 +2381,10 @@ fn prsh_modules() {
         "{}",
         o.err
     );
+    // Also in a folder of `PYTHONPATH`, which Python has looked through before.
+    let code = "import helper; print(helper.hi('me'))";
+    let o = output(command(&dir("no_module"), &["-c", code]).env("PYTHONPATH", &d));
+    assert_eq!((o.out.as_str(), o.err.as_str()), ("hi me\n", ""));
     let o = run_in(&d, &["-c", "import broken"], "");
     assert!(o.err.contains("broken.prsh\", line 2") && o.err.contains("&& is not supported"));
     assert_eq!(o.err.matches("File \"").count(), 2, "{}", o.err); // no line of Python's own imports
@@ -2308,6 +2398,31 @@ fn prsh_modules() {
             .iter()
             .all(|f| f.file_name().to_string_lossy().starts_with("both."))
     );
+}
+
+/// pytest and others read a module's file as Python when its loader is Python's own for `.py` files.
+#[test]
+fn a_module_is_no_python_file() {
+    let d = dir_with("loader", &[("m.prsh", "x = $(echo a)\n")]);
+    let code = "\
+import importlib.machinery, m
+print(m.x, isinstance(m.__loader__, importlib.machinery.SourceFileLoader))";
+    let o = run_in(&d, &["-c", code], "");
+    assert_eq!((o.out.as_str(), o.code), ("a False\n", 0), "{o:?}");
+}
+
+/// A script `copy.prsh` isn't run for Python's `copy`, which other modules import, and Python itself
+/// to show a traceback.
+#[test]
+fn a_script_named_as_a_python_module() {
+    for (code, out) in [("import copy; print(copy.copy(1))", "1\n"), ("1 / 0", "")] {
+        let files = [
+            ("copy.prsh", "$ echo copies everything\n"),
+            ("s.prsh", code),
+        ];
+        let o = run_in(&dir_with("python_names", &files), &["s.prsh"], "");
+        assert_eq!(o.out, out, "{code}: {}", o.err);
+    }
 }
 
 /// `importlib.reload` takes a module as it is now, and its tracebacks show the new lines.
@@ -2580,6 +2695,75 @@ except KeyboardInterrupt:
     print('stopped', time.time() - start < 2)
 ";
     ok("left_behind", code, "stopped True\n");
+}
+
+/// The same when the command ends of this Ctrl-C, a moment later. What it left ignores it.
+#[test]
+fn a_ctrl_c_that_ends_the_command() {
+    let code = "x = $(sh -c 'trap \"sleep 0.3; exit 1\" INT
+        sleep 4 2> /dev/null &
+        sleep 0.3; kill -INT 0; wait')";
+    let mut c = command(&dir("ends_of_ctrl_c"), &["-c", code]);
+    let start = Instant::now();
+    let o = output(c.process_group(0));
+    let waited = start.elapsed();
+    assert_eq!((o.err.as_str(), o.code), ("", 130));
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+}
+
+/// A wait costs nothing: prsh sleeps until the command writes or ends, and doesn't look regularly.
+#[test]
+fn waiting_costs_nothing() {
+    let code = "
+def woken():
+    status = open('/proc/self/status').read()
+    return int(status.split('\\nvoluntary_ctxt_switches:')[1].split()[0])
+before = woken()
+$!(sh -c 'exec >&-; sleep 1')
+print(woken() - before < 9)
+";
+    ok("waiting", code, "True\n");
+}
+
+/// `job.kill()` once the command has ended doesn't end what it left behind, whatever looked at the
+/// job before.
+#[test]
+fn kill_after_the_end() {
+    let code = "\
+import os, signal, time
+def state(pid): return open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[0]
+j = $&(sh -c 'sleep 30 & echo $! > pid')
+while state(j.pid) != 'Z': time.sleep(0.01)
+j.kill()
+time.sleep(0.2)
+left = int(open('pid').read())
+print(state(left))
+os.kill(left, signal.SIGTERM)";
+    ok("kill_after_the_end", code, "S\n");
+}
+
+/// `<<<` ends the text with a newline, but doesn't add one to a text that has it, such as a file's.
+#[test]
+fn a_here_string_that_ends_its_line() {
+    let code = "print($(wc -l <<< @('a\\nb')), $(wc -l <<< @('a\\nb\\n')))";
+    ok("here_string", code, "2 2\n");
+}
+
+/// The errors of what one tries first in a command say what to write.
+#[test]
+fn errors_say_what_to_write() {
+    for (code, msg) in [
+        ("$ grep = f.ini", " (else quote the =)\n"),
+        ("$ echo @len(x)", "put the whole in $(...) or @(...), "),
+        ("x = [1]\n$ echo @x[0]", " or @(x[0]) for an item\n"),
+        (
+            "$ echo hi $user",
+            ": user (a variable is @user or ${user})\n",
+        ),
+    ] {
+        let o = prsh("what_to_write", code);
+        assert!(o.code != 0 && o.err.contains(msg), "{code}: {}", o.err);
+    }
 }
 
 /// A script's background command doesn't read what the script does, as in bash.

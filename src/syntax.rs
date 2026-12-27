@@ -65,7 +65,7 @@ const UNSUPPORTED: [(&str, &str); 11] = [
     (")", BRACKET),
 ];
 const BRACKET: &str =
-    "unexpected bracket (quote it, remove the $ for Python, or use $(...) when more follows)";
+    "unexpected bracket (quote it, put the whole in $(...) or @(...), or remove the $ for Python)";
 
 #[derive(Debug, Default)]
 pub struct Cmd {
@@ -107,11 +107,9 @@ pub fn parse(text: &str) -> Res<Vec<Cmd>> {
 
 /// What `text`, the input before the cursor, ends in the middle of.
 pub fn cursor(text: &str) -> Cursor {
-    let cell = OnceCell::new();
-    let mut sc = Sc::new(text);
-    sc.cursor = Some(&cell);
+    let sc = Sc::new(text);
     let _ = sc.py(0, None);
-    cell.into_inner().unwrap_or(Cursor::Nothing)
+    sc.cursor.into_inner().unwrap_or(Cursor::Nothing)
 }
 
 /// The last word of the last command in `code` (up to an error), as written, for Alt-.
@@ -166,11 +164,12 @@ fn sh_call(sign: &str, text: &str, slots: &[String]) -> String {
     format!("__prsh_sh__(\"{sign}\", {}{slots}{lines})", py_str(text))
 }
 
+#[derive(Default)]
 struct Sc<'a> {
     s: &'a str,
     b: &'a [u8],
-    /// Where to note what the text ends in the middle of, when that is wanted.
-    cursor: Option<&'a OnceCell<Cursor>>,
+    /// What the text ends in the middle of.
+    cursor: OnceCell<Cursor>,
     /// The last word read, as written.
     last: Cell<&'a str>,
     /// The `$` constructs of the Python code being read, each with the code that takes its place.
@@ -182,19 +181,15 @@ impl<'a> Sc<'a> {
         Sc {
             s,
             b: s.as_bytes(),
-            cursor: None,
-            last: Cell::default(),
-            found: RefCell::default(),
+            ..Default::default()
         }
     }
 
     /// Notes what the text ends in the middle of, if it ends at `i`. The innermost part of it does
     /// so first, and that one is kept.
     fn note(&self, i: usize, what: impl FnOnce() -> Cursor) {
-        if let Some(cell) = self.cursor
-            && self.eof(i)
-        {
-            cell.get_or_init(what);
+        if self.eof(i) {
+            self.cursor.get_or_init(what);
         }
     }
 
@@ -253,82 +248,55 @@ impl<'a> Sc<'a> {
 
     /// Reads Python code up to `end`: the `)` that closes an `@(`, the `}` of an f-string's field
     /// (or the `:` before its format), or `None`, the end of the input. Returns where it ends.
-    fn py(&self, mut i: usize, end: Option<u8>) -> Res<usize> {
-        let start = i;
+    fn py(&self, start: usize, end: Option<u8>) -> Res<usize> {
+        let (mut i, mut stmt) = (start, start); // where the statement starts
         let mut depth = 0usize;
-        let field = end == Some(b'}');
-        let mut stmt = end.is_none(); // at the start of a statement
         let mut lambdas = 0; // whose parameters the next `:` ends, not a block's header
-        loop {
-            if self.eof(i) {
-                self.note(i, || Cursor::Python);
-                if end == Some(b')') {
-                    return self.err("missing ) to close @(", start - 2, true);
+        while !self.eof(i) {
+            let c = self.b[i];
+            i = match c {
+                _ if depth == 0 && (end == Some(c) || end == Some(b'}') && c == b':') => {
+                    return Ok(i);
                 }
-                return Ok(i);
-            }
-            match self.b[i] {
-                c if depth == 0 && (end == Some(c) || field && c == b':') => return Ok(i),
-                b'#' => i = self.comment(i),
-                b'\'' | b'"' => {
-                    i = self.string(i, false)?;
-                    stmt = false;
-                }
-                b'\\' if self.at(i + 1) == b'\n' => i += 2,
-                b'\n' => {
-                    i += 1;
-                    if depth == 0 && end.is_none() {
-                        stmt = true;
-                    }
-                }
-                b' ' | b'\t' | b'\x0c' => i += 1,
-                b'(' | b'[' | b'{' => {
-                    depth += 1;
-                    i += 1;
-                    stmt = false;
-                }
-                b')' | b']' | b'}' => {
-                    depth = depth.saturating_sub(1);
-                    i += 1;
-                    stmt = false;
-                }
-                b';' => {
-                    i += 1;
-                    stmt = true;
-                }
-                b':' => {
-                    i += 1;
-                    stmt = depth == 0 && end.is_none() && self.at(i) != b'=' && lambdas == 0;
-                    lambdas -= u32::from(depth == 0 && lambdas > 0);
-                }
+                b'#' => self.comment(i),
+                b'\'' | b'"' => self.string(i)?,
+                b' ' => i + 1,
+                b'\\' if self.at(i + 1) == b'\n' => i + 2,
                 b'$' => {
-                    let (end, code) = self.dollar(i, stmt)?;
-                    self.found.borrow_mut().push((i..end, code));
-                    i = end;
-                    stmt = false;
+                    let blank = |c| " \t\x0c\\\n".contains(c);
+                    let first = end.is_none() && depth == 0 && self.s[stmt..i].chars().all(blank);
+                    let (next, code) = self.dollar(i, first)?;
+                    self.found.borrow_mut().push((i..next, code));
+                    next
                 }
                 _ => {
-                    let end = self.name_or_string(i)?;
-                    lambdas += u32::from(depth == 0 && &self.s[i..end] == "lambda");
-                    i = end;
-                    stmt = false;
+                    let next = self.name(i).max(i + self.char_at(i).len());
+                    match &self.s[i..next] {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                        _ if depth > 0 => {}
+                        "lambda" => lambdas += 1,
+                        ":" if lambdas > 0 => lambdas -= 1,
+                        "\n" | ";" | ":" => stmt = next,
+                        _ => {}
+                    }
+                    next
                 }
-            }
+            };
         }
-    }
-
-    /// Skips a name, an f-string, a t-string or one character. Returns the position after it.
-    fn name_or_string(&self, i: usize) -> Res<usize> {
-        let j = self.name(i).max(i + self.char_at(i).len());
-        let is = |prefix: &&str| self.s[i..j].eq_ignore_ascii_case(prefix);
-        let fstring =
-            matches!(self.at(j), b'\'' | b'"') && ["f", "t", "fr", "rf", "tr", "rt"].iter().any(is);
-        if fstring { self.string(j, true) } else { Ok(j) }
+        self.note(i, || Cursor::Python);
+        if end == Some(b')') {
+            return self.err("missing ) to close @(", start - 2, true);
+        }
+        Ok(i)
     }
 
     /// Skips a Python string literal starting at the quote `i` and returns the position after it.
     /// An unterminated one-line string is left for Python to report.
-    fn string(&self, i: usize, fstring: bool) -> Res<usize> {
+    fn string(&self, i: usize) -> Res<usize> {
+        let before = self.s[..i].trim_end_matches(is_xid_continue).len();
+        let is = |prefix: &&str| self.s[before..i].eq_ignore_ascii_case(prefix);
+        let fstring = ["f", "t", "fr", "rf", "tr", "rt"].iter().any(is);
         let q = self.b[i];
         let triple = self.at(i + 1) == q && self.at(i + 2) == q;
         let mut j = if triple { i + 3 } else { i + 1 };
@@ -348,24 +316,10 @@ impl<'a> Sc<'a> {
                     return Ok(j + if triple { 3 } else { 1 });
                 }
                 b'{' if fstring && self.at(j + 1) == b'{' => j += 2,
-                b'{' if fstring => j = self.field(j + 1)?,
+                b'{' if fstring => j = self.py(j + 1, Some(b'}'))?, // its format is read as text
                 _ => j += 1,
             }
         }
-    }
-
-    /// Skips an f-string's field, after its `{`: Python, then maybe a format, which is text with
-    /// fields of its own. Returns the position after its `}`.
-    fn field(&self, i: usize) -> Res<usize> {
-        let mut j = self.py(i, Some(b'}'))?;
-        while !self.eof(j) {
-            j = match self.b[j] {
-                b'}' => return Ok(j + 1),
-                b'{' => self.field(j + 1)?,
-                _ => j + 1,
-            };
-        }
-        Ok(j)
     }
 
     /// A `$` in Python code or in a command. Returns the position after it and its Python code.
@@ -452,7 +406,7 @@ impl<'a> Sc<'a> {
             // `FOO=1 make`, or a line of Python after the `$ ` that the prompt typed.
             let sets = |end| end > i && ["=", " = "].iter().any(|op| self.s[end..].starts_with(op));
             if cmd.words.is_empty() && sets(self.name(i)) {
-                let msg = "to set a variable, write x = 1 without the $, or env X=1 cmd";
+                let msg = "to set a variable, write x = 1 without the $, or env X=1 cmd (else quote the =)";
                 return self.err(msg, i, false);
             }
             // Where a redirection starts, after its number (`2>`).

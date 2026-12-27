@@ -1,6 +1,6 @@
 //! The interactive shell: prompt, history, multi-line input, completion, terminal integration.
 
-use crate::{Outcome, complete, exec, read, report, run, set_argv, syntax, why};
+use crate::{NORC, Outcome, complete, exec, read, report, run, set_argv, syntax, why};
 use pyo3::prelude::*;
 use pyo3::types::IntoPyDict;
 use reedline::{
@@ -19,6 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 /// What prsh types at the start of each new line, for a command to follow. It is text like any
 /// other: to write Python, delete it.
@@ -27,11 +28,10 @@ const START: &str = "$ ";
 /// `rc`: sets `sys.argv` and runs `~/.prshrc` first. Without it (`-i`), a script just did.
 pub fn run(rc: bool) -> i32 {
     run::init_job_control();
-    // With a relative HOME, no `.prshrc` and a history in memory only: they would be the current
-    // folder's, which may come with what is being worked on.
-    let home = std::env::home_dir().filter(|h| h.is_absolute());
+    // Where `.prshrc` and the history are, which stays in memory without it. Not a relative HOME:
+    // the files would be the current folder's, which may come with what is being worked on.
+    let home = std::env::home_dir().filter(|h| h.is_absolute() && !NORC.load(Ordering::Relaxed));
     Python::attach(|py| {
-        let _ = run::flush_python(py); // what a script (`-i`) printed without a newline
         if !rc {
             return;
         }
@@ -83,9 +83,7 @@ pub fn run(rc: bool) -> i32 {
                 let _ = rl.sync_history();
                 osc("133;C");
                 let outcome = Python::attach(|py| {
-                    let r = exec(py, &line, "<stdin>".as_ref(), true).map_err(|e| report(py, e));
-                    let _ = run::flush_python(py);
-                    r
+                    exec(py, &line, "<stdin>".as_ref(), true).map_err(|e| report(py, e))
                 });
                 match outcome {
                     Err(Outcome::Exit(code)) => return code,
@@ -383,26 +381,24 @@ fn enter(input: &mut LineBuffer) {
         [b'$', b' ', b'$', c, ..] if *c == b' ' || syntax::SIGNS.contains(c) => &typed[2..],
         _ => &typed,
     };
-    let code = syntax::translate(text);
-    let more = match &code {
-        Ok(code) => unfinished(text, code),
-        Err(e) => e.incomplete, // in a command, or a string
-    };
-    if !more {
+    if !unfinished(text) {
         let end = text.trim_end(); // but a `\` keeps what comes after it
         let text = if end.ends_with('\\') { text } else { end };
         return input.set_buffer(if text == "$" { "" } else { text }.into()); // a bare `$ `
     }
     let (start, end) = (input.line_start_index(), input.find_current_line_end());
     let line = &typed[start..end];
-    let before = syntax::translate(&typed[..start]);
-    if end < typed.len() && line.trim().is_empty() && code.is_ok() && before.is_ok() {
-        // An empty line runs the block above its other lines too, where it isn't kept.
-        input.set_buffer(typed[..start].to_string() + &typed[end + 1..] + "\n");
-        return enter(input);
+    if end < typed.len() && line.trim().is_empty() && syntax::translate(&typed[..start]).is_ok() {
+        // An empty line runs a whole block above its other lines too, where it isn't kept.
+        let block = typed[..start].to_string() + &typed[end + 1..] + "\n";
+        if !unfinished(&block) {
+            input.set_buffer(block);
+            return enter(input);
+        }
     }
     let mut indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-    if code.is_ok() && line.trim_end().ends_with(':') {
+    // Its Python, as a command may end with a `:` too: `$ scp f @host:`.
+    if syntax::translate(&typed[..end]).is_ok_and(|code| code.trim_end().ends_with(':')) {
         indent.push_str("    ");
     }
     input.move_to_line_end();
@@ -491,16 +487,17 @@ fn terminal_marks(host: &str, cwd: &Path, dir: &str) {
     osc(&format!("2;prsh {dir}"));
 }
 
-/// Whether more can follow `input`, whose Python is `code`: an open bracket, a line ending with
-/// `:`, or an indented line of a block (an empty line ends the block).
-fn unfinished(input: &str, code: &str) -> bool {
+/// Whether more can follow `input`: an open quote or bracket, a line ending with `:`, or an indented
+/// line of a block (an empty line ends the block).
+fn unfinished(input: &str) -> bool {
+    let code = match syntax::translate(input) {
+        Ok(code) => code,
+        Err(e) => return e.incomplete, // in a command, or a string
+    };
     let last = input.rsplit('\n').next().unwrap_or("");
-    let mut code = code.to_string();
     let block = last.starts_with([' ', '\t']) && !last.trim().is_empty() && input.contains('\n');
-    if !block && !last.ends_with('\\') {
-        code.push('\n'); // a block that ends there is whole
-    }
-    // A paste may hold several statements, which "single" doesn't take.
+    // For "single", a block goes on until an empty line. For "exec", which takes the several
+    // statements of a paste, it is whole as it is.
     let mode = if block { "single" } else { "exec" };
     let more = Python::attach(|py| {
         let names = [("code", &*code), ("mode", mode)].into_py_dict(py)?;

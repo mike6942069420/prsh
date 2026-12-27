@@ -4,7 +4,7 @@
 def git(*args):
     """git's output as lines, or none when it fails (outside a repository...)."""
     try:
-        return $*(git @args)
+        return $*(git -c core.quotePath=false @args)  # `é.txt`, not `"\303\251.txt"`
     except ShellError:
         return []
 
@@ -28,7 +28,9 @@ def complete(words):
             return own
     if command in ("checkout", "switch", "merge", "rebase", "branch", "cherry-pick", "reset",
                    "log", "diff", "show", "tag", "worktree"):
-        return refs("refs/heads", "refs/tags", "refs/remotes")
+        found = [] if "--" in words[:-1] else refs("refs/heads", "refs/tags", "refs/remotes")
+        # Files when none starts like it, as in bash: `git diff src/m`, `git checkout -- a`.
+        return found if any(ref.startswith(typed) for ref in found) else None
     if command in ("push", "pull", "fetch"):
         # The remote, then its branches, each once.
         if len(words) == 3:

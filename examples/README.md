@@ -163,7 +163,7 @@ bash-completion. To give another program a file's completion, link it the same w
 - [scp](completions/scp.prsh): rsync, sshfs
 - [modprobe](completions/modprobe.prsh): modinfo, rmmod
 - [pacman](completions/pacman.prsh): paru, yay
-- [sudo](completions/sudo.prsh): doas, sudo-rs
+- [sudo](completions/sudo.prsh): doas, setsid, sudo-rs
 - [ssh](completions/ssh.prsh): autossh, slogin
 - [kill](completions/kill.prsh): pwdx, reptyr
 - [service](completions/service.prsh): invoke-rc.d, update-rc.d

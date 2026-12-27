@@ -11,13 +11,10 @@ use pyo3::types::PyDict;
 use reedline::{Completer, Span, Suggestion};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::SyncSender;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use unicode_ident::is_xid_continue;
-
-/// Cleared by `--no-completions`: completion files are never looked for.
-pub static FILES: AtomicBool = AtomicBool::new(true);
 
 /// Where errors of completion files go: printed above the line being edited.
 pub static ERRORS: OnceLock<SyncSender<String>> = OnceLock::new();
@@ -40,7 +37,7 @@ impl Completer for Shell {
         let shell = matches!(cursor, Cursor::Word { .. } | Cursor::Name);
         let (start, mut found) = match cursor {
             Cursor::Nothing => (pos, Vec::new()),
-            Cursor::Python | Cursor::Name => python_names(before),
+            Cursor::Python | Cursor::Name => completing(|| python_names(before)),
             // Not `wl-copy`: after a `$` alone, only its `wl` would be the command.
             Cursor::Command(start) => {
                 let mut names = commands(&before[start..]);
@@ -80,9 +77,9 @@ enum Found {
     Words(Vec<String>),
 }
 
-/// Runs what may call completion files (`completions`). Their commands then leave the terminal to the
-/// line editor (`run::COMPLETING`), and Ctrl-C, a key in the editor's raw mode, sends SIGINT again,
-/// so it stops a command or a loop that takes too long.
+/// Runs what may call the user's code: completion files, or an object's properties. Its commands then
+/// leave the terminal to the line editor (`run::COMPLETING`), and Ctrl-C, a key in the editor's raw
+/// mode, sends SIGINT again, so it stops a command or a loop that takes too long.
 fn completing<T>(f: impl FnOnce() -> T) -> T {
     let mut saved: libc::termios = unsafe { std::mem::zeroed() };
     unsafe { libc::tcgetattr(run::STDIN, &mut saved) };
@@ -120,7 +117,7 @@ fn completions(words: &[String]) -> Found {
             let words = crate::USAGE.split([' ', '\n', ',', '[', ']']);
             Found::Words(words.map(String::from).collect())
         }
-        _ if !FILES.load(Ordering::Relaxed) => Found::Files(Kind::All),
+        _ if crate::NORC.load(Ordering::Relaxed) => Found::Files(Kind::All),
         _ => Python::attach(|py| from_file(py, &name, words))
             .map_or(Found::Files(Kind::All), Found::Words),
     }
@@ -327,7 +324,6 @@ fn suggestions(mut names: Vec<String>, typed: &str) -> Vec<Suggestion> {
 /// Builtins and executables on PATH starting with `prefix`.
 fn commands(prefix: &str) -> Vec<String> {
     let mut names = run::BUILTINS.map(String::from).to_vec();
-    names.retain(|name| name.starts_with(prefix));
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path) {
         let Ok(entries) = std::fs::read_dir(&dir) else {

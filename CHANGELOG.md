@@ -3,6 +3,42 @@
 Changes you can notice when using prsh, newest first. **Breaking** marks a change that can make an
 existing script behave differently.
 
+## 0.15.0 (2026-12-27)
+- **Breaking:** a `.prsh` file never takes the place of a module of Python's own library. A script
+  named `copy.prsh` ran when another one in its folder imported `logging`, which imports Python's
+  `copy`. If a module of yours has the name of one of Python's (`secrets.prsh`), rename it.
+- **Breaking:** at the prompt, Ctrl-Z stops `$?(cmd)`, as it stops a command alone on its line. It did
+  nothing. It still does nothing to a command whose output Python gets, as in `x = $(cmd)`.
+- **Breaking:** `<<< @text` adds no newline to a text that ends with one. It always added one, so
+  `$ tee notes.txt <<< @text` wrote an empty line at the end of such a text.
+- **Breaking:** `--norc` takes the place of `--no-completions`. It leaves out the completion files,
+  and also `~/.prshrc`, the history file, and what Python loads from `~/.local` and `PYTHONPATH`.
+- At the prompt, tracebacks show the lines you typed. They only gave their numbers.
+- In `prsh s.prsh > log 2>&1`, what a script printed comes before the error that ends it. It came
+  after.
+- One Ctrl-C stops `x = $(cmd)` also when the command left a process behind that holds its output. It
+  took two.
+- `examples/completions/git.prsh` gives files where git takes them (`git diff src/m`,
+  `git checkout -- a`), and shows names such as `é.txt` as they are. If you copied this file, copy it
+  again.
+- Tab after `setsid -f` completes the program to start, with `examples/completions/setsid.prsh`.
+- Enter after a command that ends with `:` (`$ echo to @host:`) keeps the indentation. It added more,
+  and the block was then a syntax error. On an empty line in open brackets, Enter adds a line.
+- Tab after `repo.branch.` runs your code when `branch` is a property. Ctrl-C now stops one that takes
+  too long, and what its commands print no longer goes over the line.
+- Clearer errors for `$ echo $user` (a variable is `@user` or `${user}`), `$ echo @x[0]` (write
+  `@(x[0])`), `$ echo @len(x)` and `$ grep = f` (quote the `=`).
+- `fg` in a thread is an error. It ended the shell.
+- `job.kill()` never ends what a command that has already ended left behind. Sometimes it did.
+- pytest loads plugins and fixtures written as `.prsh` modules. It read them as Python.
+- Tracebacks show Python's `^^^` marks for the lines of `.py` modules, and python3 no longer loses
+  them for a module that prsh imported first.
+- With the Nix package, a script that starts itself again with `sys.orig_argv` keeps its Python
+  packages.
+- Building with Python 3.11 stops with an error that says why. It gave a prsh that refused commands in
+  f-strings.
+- prsh starts 0.25 ms faster.
+
 ## 0.14.0 (2026-12-27)
 - **Breaking:** prsh needs Python 3.12 or newer. It was 3.11.
 - An f-string's `{}` takes commands and `${NAME}`, as any other Python code does:

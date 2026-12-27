@@ -59,7 +59,7 @@ let
         passthru = { inherit withPackages; };
       }
       ''
-        makeBinaryWrapper ${unwrapped}/bin/prsh $out/bin/prsh \
+        makeBinaryWrapper ${unwrapped}/bin/prsh $out/bin/prsh --inherit-argv0 \
           --set NIX_PYTHONPATH ${env}/${python3.sitePackages} \
           --set NIX_PYTHONEXECUTABLE ${env}/bin/python3
         ln -s ${unwrapped}/share $out/share

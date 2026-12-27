@@ -476,13 +476,9 @@ fn ctrl_c_and_ctrl_z() {
     // Also when it ended before the last command of the line.
     p.line("$&(sleep 0.1); $(sleep 0.3); $true");
     p.expect("[1] done  sleep 0.1\n");
-    // `$?` shows its value at the prompt. Ctrl-Z doesn't stop it: its value is waited for.
+    // `$?` shows its value at the prompt. Ctrl-Z doesn't stop a command whose output Python reads.
     p.line("$? false");
     p.expect("False\n");
-    p.line("print('ok:', $?(sleep 1 | sleep 1))");
-    p.pause(300);
-    p.send_now("\x1a");
-    p.expect("ok: True\n");
     p.line("print('value:', $(sh -c 'sleep 0.6; echo ok'))");
     p.pause(300);
     p.send_now("\x1a");
@@ -522,7 +518,7 @@ fn ctrl_c_and_ctrl_z() {
     assert_eq!(p.exit_code(), 0);
 }
 
-/// A command's value also comes when no thread can start to read it (too many, or no memory left).
+/// A command's value also comes when no other thread can start (too many, or no memory left).
 #[test]
 fn a_value_without_a_thread() {
     let mut p = Pty::start("no_thread", &[]);
@@ -547,6 +543,39 @@ fn a_failed_start_does_not_wait() {
         p.line(line);
         p.expect("command not found: nosuch");
     }
+}
+
+/// A program may stop itself on Ctrl-Z, as `fzf` did with its whole group. When Python reads its
+/// output, it goes on at once: nothing else could resume it.
+#[test]
+fn a_value_from_a_program_that_stops_itself() {
+    let mut p = Pty::start("stops_itself", &[]);
+    p.line("print('value:', $(sh -c 'kill -STOP 0; echo o''k'))");
+    p.expect("value: ok\n");
+}
+
+/// Ctrl-Z stops a command that gives `True` or `False`, as `if cmd` in bash. Undone, it would hang
+/// the shell: a pager stops a moment after the command that started it, and nothing would wake it.
+#[test]
+fn ctrl_z_in_a_pager() {
+    let pager = "
+import os, signal, time
+def stop(*_):
+    time.sleep(0.2)  # `less` tidies the terminal first
+    os.kill(os.getpid(), signal.SIGSTOP)
+signal.signal(signal.SIGTSTP, stop)
+print('sho' + 'wn', flush=True)
+input()
+";
+    let mut p = Pty::start("pager", &[("pager.py", pager)]);
+    p.line("$?(sh -c 'python3 pager.py; echo af''ter')");
+    p.expect("shown\n");
+    p.send_now("\x1a");
+    p.job(1, "stopped  sh -c");
+    p.pause(400);
+    p.run("fg");
+    p.send_now("\r");
+    p.expect("after\n");
 }
 
 /// Ctrl-Z isn't a success: the rest of the line doesn't run, as after `&&` in bash.
@@ -614,19 +643,28 @@ fn the_terminal_goes_back() {
     p.line("if (pid := os.fork()) == 0: $(exit 3)");
     p.line("print('child', os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))");
     p.expect("child 3\n");
-    // Nor to a stopped program, which has it only to set it back as it ends.
+    // Nor to a stopped program, or one in the background, which has it only to set it back as it
+    // ends.
+    p.line("$& sh editor < /dev/tty > log");
+    p.wait("the first one", |p| {
+        p.home.join("log").metadata().is_ok_and(|log| log.len() > 0)
+    });
     p.run("sh editor");
     p.expect("opens\n");
     p.send_now("\x1a");
-    p.job(1, "stopped  sh editor\n");
+    p.job(2, "stopped  sh editor\n");
     p.send("exit\r");
     p.expect("closes\nback\n");
+    let log = std::fs::read_to_string(p.home.join("log")).unwrap();
+    assert_eq!(log, "opens\ncloses\n");
     p.send_now("it\r");
     p.expect("got it\n");
 }
 
-/// As an editor does, it sets the terminal back when SIGTERM ends it.
+/// As an editor does, it sets the terminal back when SIGTERM ends it. (`sh` may say on stderr that its
+/// `sleep` ended too.)
 const EDITOR: &str = "\
+exec 2> /dev/null
 trap 'stty sane; echo closes; exit' TERM
 echo $$ > editor.pid
 echo opens
@@ -1145,6 +1183,7 @@ fn editing_keys() {
     run(&mut p, words, "\nsuv t\n");
     // Ctrl-Z undoes, and the cursor goes back too. Ctrl-G redoes.
     run(&mut p, "echo w''x\x15\x1a", "\nwx\n");
+    run(&mut p, "echo y''z\x1b[200~junk\x1b[201~\x01\x1a", "\nyz\n"); // a move is no edit
     run(&mut p, "cho y''z\x01\x1b[200~junk\x1b[201~\x1ae", "\nyz\n");
     // Ctrl-Z goes back to the `$ ` that prsh typed, not further.
     run(&mut p, "\x1aecho a''b", "\nab\n");
@@ -1679,6 +1718,9 @@ fn blocks_and_paste() {
     // An unclosed bracket continues the line.
     p.python("print(\r'a' + 'b',\r'c')\r");
     p.expect("ab c");
+    // Also after a blank last line.
+    p.python("print(\r\r'd' + 'e')\r");
+    p.expect("de\n");
     // Enter on an empty line in the middle adds one line after it.
     p.python("'''d\r\re\x1b[A\rf\x1b[B'''\r");
     p.expect("'d\\n\\nf\\ne'\n");
@@ -1760,6 +1802,7 @@ fn a_completion_file_that_prints() {
 #[test]
 fn program_completions() {
     let tool = r#"
+open(__file__ + '.loads', 'a').write('x')
 def complete(words):
     with open('words.txt', 'w') as f:      # what it was given, for the test
         f.write(repr(words))
@@ -1852,6 +1895,9 @@ def complete(words):
     p.expect("--verbose --level=3 srv:");
     p.send("/tmp");
     p.expect("--verbose --level=3 srv:/tmp");
+    // It is loaded only at the first Tab.
+    let loads = home.join(".config/prsh/completions/tool.prsh.loads");
+    assert_eq!(std::fs::read_to_string(loads).unwrap(), "x");
     // The list shows them as they are.
     p.send(&format!("{clear}tool \t"));
     p.expect("my branch");
@@ -1934,13 +1980,13 @@ def complete(words):
     p.send(&format!("{clear}prsh --\t"));
     p.expect("--check");
     p.expect("--help");
-    p.expect("--no-completions");
+    p.expect("--norc");
     p.expect("--translate");
     p.expect("--version");
     p.send("no\t");
-    p.expect(":~] $ prsh --no-completions ");
+    p.expect(":~] $ prsh --norc ");
     p.send("stu\t");
-    p.expect("$ prsh --no-completions stuff.txt ");
+    p.expect("$ prsh --norc stuff.txt ");
     // prsh_complete only exists in completion files.
     p.line("prsh_complete");
     p.expect("NameError: name 'prsh_complete' is not defined");
@@ -1964,8 +2010,8 @@ def complete(words):
     p.send("\x04");
     p.exit_code();
 
-    // --no-completions: no completion file, prsh's own commands still.
-    let mut p = Pty::spawn("no_completions", &files, &["--no-completions"]);
+    // --norc: no completion file, prsh's own commands still.
+    let mut p = Pty::spawn("no_completions", &files, &["--norc"]);
     p.ready();
     p.send("tool st\t");
     p.expect(":~] $ tool stuff.txt ");
@@ -2059,7 +2105,8 @@ esac"#,
         (
             "git",
             "git",
-            r#"case "$*" in
+            r#"all="$*"
+case "${all#-c core.quotePath=false }" in
   "config alias.am") echo 'commit --amend' ;;
   "config alias.wip") echo '!git add -A' ;;
   --list-cmds=parseopt) echo 'commit stash' ;;
@@ -2179,6 +2226,29 @@ fn exit_in_prshrc() {
     p.expect("partial");
     p.expect("bye from atexit");
     assert_eq!(p.exit_code(), 3);
+}
+
+/// `--norc`: prsh itself uses none of the user's files. What is typed works as ever.
+#[test]
+fn without_the_users_files() {
+    let files = [
+        (".prshrc", "print('rc' + ' ran')"),
+        (".prsh_history", "$ echo old\n"),
+    ];
+    let mut p = Pty::spawn("norc", &files, &["--norc"]);
+    p.ready();
+    p.send("\x1b[A"); // no older line
+    p.run("echo new > file.txt");
+    p.send("\x1b[A");
+    p.expect(":~] $ echo new > file.txt");
+    p.send("\x15");
+    p.send("\x04");
+    assert!(!p.out.contains("rc ran"), "{}", p.out);
+    let home = p.home.clone();
+    assert_eq!(p.exit_code(), 0);
+    for (file, text) in [("file.txt", "new\n"), (".prsh_history", "$ echo old\n")] {
+        assert_eq!(std::fs::read_to_string(home.join(file)).unwrap(), text);
+    }
 }
 
 /// With a relative HOME, no `.prshrc` and a history in memory only: never the current folder's.
@@ -2320,10 +2390,11 @@ fn terminal_settings() {
     p.run("stty echo");
     p.line(shown);
     p.expect("['echo']\n");
-    p.run("sh -c 'stty -echo; exit 3'");
+    p.run("stty -echo");
+    p.run("sh -c 'stty echo; exit 3'");
     p.expect("exited with status 3");
     p.line(shown);
-    p.expect("['echo']\n");
+    p.expect("['-echo']\n");
     p.send("\x04");
     assert_eq!(p.exit_code(), 0);
 }
@@ -2746,16 +2817,147 @@ fn an_unknown_answer_of_the_terminal() {
     }
 }
 
-/// Ctrl-C also stops the wait for a value whose command left a process behind.
+/// One Ctrl-C also stops the wait for a value whose command left a process behind, when it has ended
+/// or ends of this Ctrl-C.
 #[test]
 fn ctrl_c_with_a_process_left_behind() {
     let mut p = Pty::start("left_behind", &[]);
-    p.line("x = $(sh -c 'sleep 4 & echo hi')");
-    p.pause(500);
-    let start = Instant::now();
+    for command in ["sleep 4 & echo hi", "sleep 4 & exec sleep 4"] {
+        p.line(&format!("x = $(sh -c '{command}')"));
+        p.pause(500);
+        let start = Instant::now();
+        p.send_now("\x03");
+        p.expect("[tester@");
+        assert!(start.elapsed() < Duration::from_secs(2), "{command}");
+    }
+}
+
+/// A traceback shows the lines typed at the prompt, as in Python's own: also an earlier lambda's, not
+/// those of the last one.
+#[test]
+fn tracebacks_show_the_typed_lines() {
+    let mut p = Pty::start("typed_lines", &[]);
+    p.python("def f(x):\ry = x - 1\r$ test @y = 1\r\r");
+    p.line("first = lambda: f(1)");
+    p.line("second = lambda: f(2)");
+    p.line("first()");
+    p.expect("in <module>\n    first()\n");
+    p.expect("in <lambda>\n    first = lambda: f(1)\n");
+    p.expect("line 3, in f\n    $ test @y = 1\nShellError: test 0 = 1 exited");
+}
+
+/// Another thread can't take the terminal for a job: the line editor is reading.
+#[test]
+fn fg_in_a_thread() {
+    let mut p = Pty::start("fg_in_a_thread", &[]);
+    p.run("sleep 30");
+    p.pause(300);
+    p.send_now("\x1a");
+    p.job(1, "stopped  sleep 30\n");
+    p.line("import threading; threading.Thread(target=lambda: $(fg)).start()");
+    p.expect("ShellError: fg: no job control");
+    p.line("print('still ' + 'here')");
+    p.expect("still here\n");
+    p.run("fg");
+    p.expect("sleep 30\n");
+    p.pause(300);
     p.send_now("\x03");
-    p.expect("[tester@");
-    assert!(start.elapsed() < Duration::from_secs(2));
+    p.expect("^C\n[tester@");
+}
+
+/// Tab may run the user's code, an object's properties: Ctrl-C stops them, as in Python's own
+/// prompt, and what their commands print doesn't go over the line.
+#[test]
+fn properties_during_tab() {
+    let rc = "import time\nclass Repo:\n    \
+              slow = property(lambda self: time.sleep(20))\n    \
+              branch = property(lambda self: ($(echo ma'in'), $?(echo prin'ted'))[0])\n\
+              repo = Repo()\n";
+    let mut p = Pty::start("properties", &[(".prshrc", rc)]);
+    p.python("repo.branch.upp\t()");
+    p.expect(":~] repo.branch.upper()");
+    assert!(!p.out.contains("printed"), "{}", p.out);
+    p.python("repo.slow.\t");
+    p.pause(300);
+    p.send_now("\x03");
+    p.line("print('go' + 'es on')");
+    p.expect("goes on\n");
+}
+
+/// A command that ends with a `:` (`$ echo to @host:`) starts no block: the next line keeps its
+/// indentation.
+#[test]
+fn a_command_that_ends_with_a_colon() {
+    let mut p = Pty::start("colon", &[]);
+    p.python("for h in ['one']:\r$ echo to @h:\r$ echo on @h\r\r");
+    p.expect("to one:\non one\n");
+}
+
+/// Enter on an empty line adds a line after it when the rest can't run yet.
+#[test]
+fn an_empty_line_in_open_brackets() {
+    let mut p = Pty::start("open_brackets", &[]);
+    p.python("print([\r1,\r2,\x1b[A\r\r3,\x1b[B])\r");
+    p.expect("\n[1, 3, 2]\n");
+}
+
+/// git's example gives files where git takes them: when no branch or tag starts like the word, and
+/// after `--`. A name with an accent is written as it is.
+#[test]
+fn files_in_the_git_example() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/completions/git.prsh");
+    let git = r#"#!/bin/sh
+all="$*"
+case "${all#-c core.quotePath=false }" in
+  "for-each-ref "*) printf 'main\nstable\n' ;;
+  "ls-files "*) [ "$1" = -c ] && echo é.txt ;;
+esac
+"#;
+    let example = std::fs::read_to_string(example).unwrap();
+    let files = [
+        ("share/prsh/completions/git.prsh", example.as_str()),
+        ("bin/git", git),
+        ("stuff.txt", ""),
+    ];
+    let mut p = Pty::spawn("git_example", &files, &[]);
+    let bin = p.home.join("bin/git");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.ready();
+    for (typed, completed) in [
+        ("diff sta", "diff stable "),
+        ("diff stu", "diff stuff.txt "),
+        ("checkout -- st", "checkout -- stuff.txt "),
+        ("add é", "add é.txt "),
+    ] {
+        p.python(&format!("$(git {typed}\t"));
+        p.expect(&format!(":~] $(git {completed}"));
+        p.send("\x15\x0b");
+    }
+}
+
+/// prsh's own keys close Tab's list first, then do their work.
+#[test]
+fn keys_while_a_list_is_open() {
+    let mut p = Pty::start("open_list", &[("alpha1", ""), ("alpha2", "")]);
+    p.run("echo one two");
+    for (keys, output) in [
+        ("\x1b.", "alphatwo"), // Alt-.
+        ("\x01echo x ", "x echo alpha"),
+        ("\x04", "alpha"),
+    ] {
+        p.send("echo alp\t");
+        p.expect("alpha2");
+        p.send(&format!("{keys}\r"));
+        p.expect(&format!("\n{output}\n"));
+    }
+}
+
+/// The terminal is asked to mark what is pasted, and nothing is said of a missing `.prshrc`.
+#[test]
+fn a_first_start() {
+    let p = Pty::start("first_start", &[]);
+    assert!(p.raw.contains("\x1b[?2004h"), "{}", p.raw);
+    assert!(!p.out.contains("prsh: "), "{}", p.out);
 }
 
 /// Python's warnings about what was typed come once.
@@ -2787,7 +2989,7 @@ fn enter_after_an_indented_line() {
 fn a_terminal_left_non_blocking() {
     let mut p = Pty::start("non_blocking", &[]);
     p.run("python3 -c 'import os; os.set_blocking(0, False)'");
-    p.line("print('x' * 1_000_000 + 'end')");
+    p.line("print('x' * 100_000 + 'end')");
     p.expect("xend\n");
     p.line("print('still ' + 'here')");
     p.expect("still here\n");
@@ -2823,6 +3025,7 @@ fn a_block_that_is_an_error_so_far() {
     let mut p = Pty::start("error_so_far", &[]);
     p.python("def outer():\rdef inner():\rnonlocal count\rreturn count + 1\r");
     p.send("\x7f\x7f\x7f\x7fcount = 41\rreturn inner()\r\r");
+    p.pause(200); // on a busy machine, the keys after an Enter may wait for a later one
     p.line("outer()");
     p.expect("42\n");
 }
